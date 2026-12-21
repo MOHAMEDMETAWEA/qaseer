@@ -108,9 +108,8 @@ def make_short(source_kind, video_file, url, duration, progress=gr.Progress()):
         now = time.time()
         if now - last_push > 1.5:
             last_push = now
-            progress(min(0.95, 0.05 + len(log_lines) / 90.0),
-                     desc=arabic_step(line))
-            yield ("\n".join(log_lines[-12:]), None, None)
+            progress(min(0.95, 0.05 + len(log_lines) / 90.0), desc=arabic_step(line))
+            yield (f"{arabic_step(line)}\n\n{line.strip()[:160]}", None, None)
     code = proc.wait()
     if code != 0 or not out.exists():
         raise gr.Error(friendly(log_lines))
@@ -201,7 +200,7 @@ def build():
 
         kind.change(switch, inputs=kind, outputs=[url, video])
         go.click(make_short, inputs=[kind, video, url, duration],
-                 outputs=[status, out_video, out_file], show_progress="full")
+                 outputs=[status, out_video, out_file], show_progress="hidden")
     return demo
 
 
