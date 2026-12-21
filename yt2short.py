@@ -481,6 +481,32 @@ def extractive_script(segs, n_beats=6):
     body = [x for x in body_pool if opinion is None or x is not opinion]
     need = max(1, n_beats - 3)
     if len(body) < need:
+        # auto-captions on longer videos often lack punctuation and run > 24 words;
+        # slice long items into ~12-word chunks so they still map to real timestamps
+        chunked = []
+        for it in (x for x in after if x is not hook_src and x is not clip and (opinion is None or x is not opinion)):
+            ws = it["t"].split()
+            if len(ws) <= 24:
+                if len(ws) >= 4:
+                    chunked.append(it)
+                continue
+            span = max(0.01, it["end"] - it["start"])
+            step = 12
+            for k in range(0, len(ws), step):
+                part = ws[k:k + step]
+                if len(part) < 4:
+                    continue
+                chunked.append({
+                    "t": " ".join(part),
+                    "start": it["start"] + span * k / len(ws),
+                    "end": it["start"] + span * min(len(ws), k + step) / len(ws),
+                })
+        body = chunked
+    if len(body) < need:
+        # final fallback: allow sentences before hook_src too (except hook/clip/opinion)
+        body = [x for x in clauses if x is not hook_src and x is not clip
+                and (opinion is None or x is not opinion) and len(x["t"].split()) >= 4]
+    if len(body) < need:
         raise RuntimeError(f"only {len(body)} usable sentences after the hook; an "
                            f"extractive script needs {need} more")
     # the body carries the substance: a sentence with a figure or a name outranks a
@@ -3218,11 +3244,6 @@ def main():
                     log("transcript came from the audio, not from captions")
         log(f"source: {title!r}, {len(transcript.split())} words")
 
-    if len(transcript) > DIGEST_BUDGET + 400 and not args.extractive and not args.script_file:
-        # extractive mode needs the source's own sentences verbatim: a digest would replace
-        # them with a model's paraphrase, and it costs model calls we may not have
-        transcript = condense(transcript, workdir)
-
     # 2. script (reuse a script already written in this workdir)
     if args.script_file:
         shutil.copyfile(args.script_file, workdir / "script.json")
@@ -3260,6 +3281,8 @@ def main():
         _has_key = bool(os.environ.get("OPENAI_API_KEY") or os.environ.get("GEMINI_API_KEY")
                         or os.environ.get("GROQ_API_KEY"))
         try:
+            if len(transcript) > DIGEST_BUDGET + 400:
+                transcript = condense(transcript, workdir)
             short_title, beats = write_script(transcript, title, target, args.beats,
                                               require_figure=args.hook_figure)
             if not args.no_fact_check:
