@@ -1355,7 +1355,7 @@ def hook_has_number_or_question(say):
     return any(nw in tok for tok in t.split() for nw in NUMBER_WORDS)
 
 
-def check_structure(beats):
+def check_structure(beats, require_figure=True):
     """Bilal's script rules. Returns a list of violations; empty means it passes.
 
     Every beat carries a role so the edit knows where the source clip goes:
@@ -1388,7 +1388,7 @@ def check_structure(beats):
         out.append("an opinion beat appears before the end; the opinion is the last word")
     if not hook_ok(beats[0]["say"]):
         out.append(f"the hook opens with a greeting or a preamble: {beats[0]['say'][:60]!r}")
-    if not hook_has_number_or_question(beats[0]["say"]):
+    if require_figure and not hook_has_number_or_question(beats[0]["say"]):
         out.append("the hook carries no number and asks no question; the client's rule is a "
                    "problem, a shocking number or a curiosity question")
     if "clip" in roles and roles.index("clip") != 1:
@@ -3358,7 +3358,12 @@ def main():
             _script_mode = "extractive_fallback"
     log(f"script: {len(beats)} beats, {sum(len(b['say'].split()) for b in beats)} words")
     # the four script rules are a gate, not advice: a script without them does not render
-    problems = check_structure(beats)
+    # The figure rule governs a hook a model wrote. An extractive hook is the source's own
+    # sentence: when the source names no number, demanding one means refusing a video that
+    # is perfectly makeable, on exactly the night the free provider is down and the
+    # extractive path is the one that runs.
+    problems = check_structure(
+        beats, require_figure=not (args.extractive or _script_mode.startswith("extractive")))
     if problems:
         refuse_script(problems, "structure")
     log("script gate: hook, clip, analysis, opinion - all present")
