@@ -1,0 +1,17 @@
+# Local runtime and downloaded tools
+runtime/
+ffmpeg/
+_downloads/
+
+# Local config with API keys
+config.bat
+
+# Python cache
+__pycache__/
+*.py[cod]
+
+# Logs and temporary work folders
+*.log
+work_*/
+output_demo.mp4
+out/
