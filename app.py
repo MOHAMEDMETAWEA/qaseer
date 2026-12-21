@@ -89,7 +89,11 @@ FRIENDLY_ERRORS = [
     (r"image|scene", "مقدرتش أجهّز مشاهد الفيديو. جرّب تاني."),
     (r"ffmpeg", "حصلت مشكلة في تركيب الفيديو. جرّب تاني."),
     (r"script provider rejected",
-     "خدمة كتابة السكربت مش متاحة دلوقتي، والشورت ما اتعملش. جرّب تاني بعد شوية."),
+     "خدمة كتابة السكربت رفضت الطلب دلوقتي، والشورت ما اتعملش. جرّب تاني أو ضيف مفتاح API في config.bat."),
+    (r"script provider unavailable|free limit|rate limit",
+     "الخدمة المجانية لكتابة السكربت مشغولة حالياً (تقبل طلباً كل 45 ثانية). استنى دقيقة وجرّب تاني، أو ضيف مفتاح API في config.bat."),
+    (r"invalid model",
+     "موديل كتابة السكربت غير متاح حالياً عند المزوّد. حدّث الأداة أو غيّر الموديل في config.bat."),
     (r"edge-tts failed",
      "مشكلة في توليد الصوت على السيرفر. الشورت ما اتعملش. جرّب تاني، ولو اتكررت قولنا."),
     (r"renders source footage only",
@@ -219,6 +223,7 @@ def run_pipeline(job_id, kind, source, duration, phase="full", script_path=None)
                     job["error"] = friendly("could not get a usable script")
                     return
                 job["script"] = beats
+                job["script_mode"] = data.get("script_mode") or "llm"
                 job["title"] = data.get("title") or "الشورت بتاعك"
                 job["words"] = sum(len((b.get("say") or "").split()) for b in beats)
                 job["percent"] = 100
@@ -341,6 +346,42 @@ async def api_upload(file: UploadFile = File(...), duration: int = Form(60)):
     return {"job_id": job_id}
 
 
+@app.post("/api/script-upload")
+async def api_script_upload(file: UploadFile = File(...), duration: int = Form(60)):
+    """Step one for a local file: transcribe + write the script, and stop for approval."""
+    name = (file.filename or "source.mp4").lower()
+    if not name.endswith((".mp4", ".mov", ".m4v", ".mkv", ".webm", ".mp3", ".m4a", ".wav", ".aac", ".ogg")):
+        return JSONResponse({"error": "ارفع فيديو أو صوت (mp4 أو mov أو mp3 ...)."}, status_code=400)
+    job_id = uuid.uuid4().hex[:12]
+    wd = workdir_for(job_id)
+    target = wd / ("source" + Path(name).suffix)
+    size = 0
+    with open(target, "wb") as fh:
+        while True:
+            chunk = await file.read(1024 * 1024)
+            if not chunk:
+                break
+            size += len(chunk)
+            if size > 500 * 1024 * 1024:
+                fh.close()
+                shutil.rmtree(wd, ignore_errors=True)
+                return JSONResponse({"error": "الملف كبير أوي (الحد 500 ميجا)."}, status_code=400)
+            fh.write(chunk)
+    if size < 20000:
+        shutil.rmtree(wd, ignore_errors=True)
+        return JSONResponse({"error": "الملف فاضي أو تالف. جرّب ملف تاني."}, status_code=400)
+    duration = max(30, min(90, int(duration or 60)))
+    with LOCK:
+        JOBS[job_id] = {
+            "id": job_id, "kind": "upload", "source": str(target), "url": None,
+            "duration": duration, "status": "queued", "step": 0, "percent": 1,
+            "error": None, "path": None, "title": None, "phase": "script",
+            "created": time.time(), "stage_since": time.time(),
+        }
+    kick_queue()
+    return {"job_id": job_id}
+
+
 @app.post("/api/script")
 async def api_script(payload: dict):
     """Step one: ingest + write the script, and stop for approval."""
@@ -427,6 +468,7 @@ async def api_status(job_id: str):
     }
     if job["status"] == "done" and job.get("phase") == "script":
         out["script"] = job.get("script") or []
+        out["script_mode"] = job.get("script_mode") or "llm"
     if job["status"] == "done" and job.get("path"):
         out["download"] = f"/api/download/{job_id}"
         out["size_mb"] = round(Path(job["path"]).stat().st_size / 1e6, 1)
@@ -577,8 +619,9 @@ PAGE = r"""<!doctype html>
       <div>
         <label>طول الشورت</label>
         <div class="seg" id="len">
-          <button type="button" class="on" data-v="45">٣٠–٦٠ ثانية</button>
-          <button type="button" data-v="75">٦٠–٩٠ ثانية</button>
+          <button type="button" data-v="30">٣٠ ثانية</button>
+          <button type="button" class="on" data-v="60">٦٠ ثانية</button>
+          <button type="button" data-v="90">٩٠ ثانية</button>
         </div>
       </div>
     </div>
@@ -597,12 +640,13 @@ PAGE = r"""<!doctype html>
     <div class="panel" id="panel">
       <div class="pct"><b id="stage">بنجهّز الشغل…</b><span id="pctnum">0%</span></div>
       <div class="bar"><i id="fill"></i></div>
+      <div class="hint" id="waitnote" style="display:none;text-align:right;margin-top:8px"></div>
       <ol class="steps" id="steps"></ol>
     </div>
 
     <div class="panel" id="scriptbox">
       <div class="pct"><b>راجع السكربت قبل ما نعمل الفيديو</b><span id="wordcount"></span></div>
-      <div class="hint" style="text-align:right;margin:0 0 8px">عدّل أي جملة تحبها. أول جملة هي الخطاف، خليها قوية.</div>
+      <div class="hint" style="text-align:right;margin:0 0 8px">السطر ١: الخطاف (أول ٣ ثوانٍ) • السطر ٢: سياق اللقطة الأصلية • الوسط: التحليل • الأخير: الرأي النقدي. عدّل أي جملة قبل ما نكمّل.</div>
       <textarea id="scriptedit" spellcheck="false"></textarea>
       <button class="go" id="approve">اعتمد السكربت واعمل الفيديو</button>
     </div>
@@ -618,7 +662,7 @@ PAGE = r"""<!doctype html>
 
 <script>
 const STEPS = __STEPS__;
-let duration = 45, jobId = null, timer = null, approvalMode = false, approvedBeats = null;
+let duration = 60, jobId = null, timer = null, approvalMode = false, approvedBeats = null;
 const $ = id => document.getElementById(id);
 
 document.querySelectorAll('#len button').forEach(b => b.onclick = () => {
@@ -670,6 +714,16 @@ async function poll(){
   $('fill').style.width = Math.max(2, s.percent) + '%';
   $('pctnum').textContent = s.percent + '%';
   $('stage').textContent = s.status === 'done' ? 'خلصنا' : (s.status === 'queued' ? 'في الانتظار…' : (s.steps[s.step] || 'شغالين…'));
+  const wn = $('waitnote');
+  if (s.status === 'running' && s.step === 1){
+    wn.style.display = '';
+    wn.textContent = 'كتابة السكربت بدون مفتاح API قد تاخد من دقيقة لـ ٤ دقايق لأن الخدمة المجانية تقبل طلباً كل ٤٥ ثانية. لا تقفل الصفحة.';
+  } else if (s.status === 'running' && s.step === 0){
+    wn.style.display = '';
+    wn.textContent = 'أول تشغيل فقط قد يستغرق وقتاً لتنزيل موديل التفريغ الصوتي.';
+  } else {
+    wn.style.display = 'none';
+  }
   renderSteps(s.step, s.status);
   if(s.status === 'error'){ fail(s.error); return; }
   if(s.status === 'done' && s.script && s.script.length){
@@ -677,7 +731,8 @@ async function poll(){
     $('panel').classList.remove('show');
     $('scriptbox').classList.add('show');
     $('scriptedit').value = s.script.map(b => b.say).join('\n');
-    $('wordcount').textContent = s.script.reduce((n,b)=>n+b.say.split(/\s+/).length,0) + ' كلمة';
+    $('wordcount').textContent = s.script.reduce((n,b)=>n+b.say.split(/\s+/).length,0) + ' كلمة' +
+      (s.script_mode === 'extractive_fallback' ? ' (مقتبس من الفيديو — الخدمة المجانية مشغولة)' : '');
     $('go').disabled = false; $('go').textContent = 'اصنع الشورت';
     approvedBeats = s.script;
     return;
@@ -705,7 +760,7 @@ $('go').onclick = async () => {
     const fd = new FormData();
     fd.append('file', f);
     fd.append('duration', String(duration));
-    r = await fetch('/api/upload', {method:'POST', body: fd});
+    r = await fetch('/api/script-upload', {method:'POST', body: fd});
   } else {
     const url = $('url').value.trim();
     if(!url){ fail('حط لينك الفيديو الأول.'); return; }
@@ -720,7 +775,7 @@ $('go').onclick = async () => {
   d = await r.json();
   if(!r.ok){ fail(d.error); return; }
   jobId = d.job_id;
-  approvalMode = (source === 'link');
+  approvalMode = true;
   $('go').textContent = 'بنجهّز…';
   timer = setInterval(poll, 1500);
   poll();

@@ -820,15 +820,12 @@ The structure, in this exact order:
    viewer can repeat. It must sound like a judgement, not a summary. No sign-off, no
    "استودعتكم الله", no "شكراً للمتابعة".
 
-Register: write it the way an Iraqi says it out loud. Not "Iraqi words inside an MSA
-sentence" - the sentence construction, the verb forms and the small connectors are all
-spoken Iraqi. Never use Modern Standard Arabic constructions (تغيّر، هي اللي، بأقصى، ومن ثم),
-and never use Egyptian (هي اللي، خالص، أوي، إزاي) - Egyptian is the default that creeps in
-and it is the single most common way this script reads wrong. If a sentence could be read
-aloud by a news anchor, rewrite it.
-Total spoken words between 75 and 115. Every beat also gets an English visual prompt: one
-concrete cinematic scene matching that sentence, vertical composition, photorealistic, no
-text and no watermark in the image.
+Register: write in simplified formal Arabic with a natural Iraqi tone (لغة عربية عراقية
+فصحى مبسطة) — clear, direct, and easy for any Arab viewer to understand while still
+sounding genuinely Iraqi in rhythm and word choice. Avoid stiff news-anchor phrasing,
+heavy obscure slang, and Egyptian phrasing (خالص، أوي، إزاي، بتاع، عشان).
+Keep the script concise and punchy for a {target}-second vertical short. Every beat also
+gets a short English visual prompt (photorealistic vertical scene, no text/watermark).
 
 Reply with JSON only, exactly this shape:
 {{"title": "short Arabic title", "beats": [{{"say": "الجملة", "role": "hook", "visual": "english image prompt"}}]}}"""
@@ -930,7 +927,7 @@ def llm_text(prompt):
     # measured 19 Dec: every named alias now fails ("invalid model or alias") while the
     # endpoint answers fine with NO model field at all, so the unnamed route comes first
     models = [os.environ["POLLINATIONS_MODEL"]] if os.environ.get("POLLINATIONS_MODEL") \
-        else [None, "openai-fast", "openai"]
+        else ["openai-fast", "openai", None]
     last = None
     for attempt in range(6):
         model = models[attempt % len(models)]
@@ -946,8 +943,17 @@ def llm_text(prompt):
         except urllib.error.HTTPError as e:
             detail = e.read().decode("utf-8", errors="ignore")
             last = detail[:200]
-            if "invalid model" in detail.lower() or e.code in (400, 401, 403, 404):
-                # a rejected model or key never becomes a good one by waiting: the
+            if "invalid model" in detail.lower() or e.code in (400, 404):
+                if attempt + 1 < len(models):
+                    log(f"script model {model!r} rejected (HTTP {e.code}), trying next")
+                    continue
+                raise SystemExit(
+                    "yt2short: the script provider rejected the request outright "
+                    f"(HTTP {e.code}: {detail[:120]}). Nothing was rendered. Retrying "
+                    "cannot fix a rejected model or key, so the run stops here. Pass "
+                    "--script-file with a script you already have, or fix the provider.")
+            if e.code in (401, 403):
+                # a rejected key never becomes a good one by waiting: the
                 # six 50-second retries this used to do were five minutes of silence
                 raise SystemExit(
                     "yt2short: the script provider rejected the request outright "
@@ -1470,8 +1476,11 @@ Reply with JSON only: {{"beats": [{{"say": "...", "visual": "..."}}]}}"""
 
 def write_script(transcript, title, target_sec, n_beats, require_figure=False):
     best = None
+    min_words = max(45, int(target_sec * 1.5))
+    max_words = max(min_words + 20, int(target_sec * 2.1))
     prompt = SCRIPT_PROMPT.format(title=title or "unknown", transcript=transcript[:9000],
                                   target=target_sec, beats=n_beats)
+    prompt += f"\n\nTarget spoken length: {min_words} to {max_words} words total."
     if require_figure:
         prompt += ("\n\nTHIS RUN: the hook MUST carry the single most shocking figure from the "
                    "source, written as a digit (9 million, 10%, 30%). A hook that only asks a "
@@ -3219,9 +3228,11 @@ def main():
         shutil.copyfile(args.script_file, workdir / "script.json")
         log(f"script loaded from {args.script_file}")
     cached = workdir / "script.json"
+    _script_mode = "extractive" if args.extractive else "llm"
     if cached.exists() and args.workdir:
         data = json.loads(cached.read_text(encoding="utf-8"))
         short_title, beats = data["title"], data["beats"]
+        _script_mode = data.get("script_mode") or _script_mode
         log(f"reusing the script already in {cached}")
     elif args.extractive:
         log("extractive mode: no model writes a word; every beat is the source's own")
@@ -3246,10 +3257,41 @@ def main():
         args.no_fact_check = True       # nothing to check: no model wrote these words
     else:
         log("writing the Arabic script")
-        short_title, beats = write_script(transcript, title, target, args.beats,
-                                          require_figure=args.hook_figure)
-        if not args.no_fact_check:
-            beats = fact_check(beats, transcript, target, args.beats)
+        _has_key = bool(os.environ.get("OPENAI_API_KEY") or os.environ.get("GEMINI_API_KEY")
+                        or os.environ.get("GROQ_API_KEY"))
+        try:
+            short_title, beats = write_script(transcript, title, target, args.beats,
+                                              require_figure=args.hook_figure)
+            if not args.no_fact_check:
+                beats = fact_check(beats, transcript, target, args.beats)
+        except (RuntimeError, SystemExit) as e:
+            if _has_key:
+                raise
+            log(f"keyless script provider unavailable ({str(e)[:120]}); "
+                "falling back to extractive script from the source")
+            if local_file:
+                src_for_time = local_file
+            else:
+                src_for_time = workdir / "source.mp4"
+                if not (src_for_time.exists() and src_for_time.stat().st_size > 100000):
+                    src_for_time = Path(proxy_download(args.url, workdir))
+            _segs = []
+            if not local_file:
+                try:
+                    _segs = caption_segments(args.url)
+                except Exception as e2:
+                    log(f"caption track with times unavailable ({str(e2)[:60]}), using whisper")
+            if not _segs:
+                _txt, _segs = transcribe_timed(src_for_time)
+            short_title, beats = (title or "short")[:60], extractive_script(_segs, args.beats)
+            (workdir / "script.json").write_text(
+                json.dumps({"title": short_title, "beats": beats,
+                            "script_mode": "extractive_fallback"},
+                           ensure_ascii=False, indent=2),
+                encoding="utf-8")
+            args.extractive = True
+            args.no_fact_check = True
+            _script_mode = "extractive_fallback"
     log(f"script: {len(beats)} beats, {sum(len(b['say'].split()) for b in beats)} words")
     # the four script rules are a gate, not advice: a script without them does not render
     problems = check_structure(beats)
@@ -3285,12 +3327,14 @@ def main():
             refuse_script([f"no traceable hook could be produced: {why or 'unsupported'}"],
                           "the opening beat")
     (workdir / "script.json").write_text(
-        json.dumps({"title": short_title, "beats": beats}, ensure_ascii=False, indent=2),
+        json.dumps({"title": short_title, "beats": beats,
+                    "script_mode": _script_mode}, ensure_ascii=False, indent=2),
         encoding="utf-8")
 
     if args.script_only:
         print(json.dumps({"title": short_title,
                           "beats": beats,
+                          "script_mode": _script_mode,
                           "words": sum(len(b["say"].split()) for b in beats),
                           "script_json": str((workdir / "script.json").resolve())},
                          ensure_ascii=False, indent=2))
