@@ -408,6 +408,38 @@ def extractive_script(segs, n_beats=6):
         merged[-2]["end"] = merged[-1]["end"]
         merged.pop()
     sents = merged
+
+    # YouTube's auto-captions carry no punctuation at all on long videos, so a whole
+    # stretch of speech arrives as one enormous "sentence". The 4-24 word window further
+    # down then throws every one of them away and the run dies on "only 0 usable
+    # sentences after the hook". Cut a long line into ~12-word beats instead, keeping each
+    # beat's share of the line's own timings, so the words and their order stay the
+    # source's. This runs before the "fewer than five sentences" check so a video that
+    # arrives as three run-on blocks is measured by the beats it can actually yield.
+    def split_long(items, limit=24, size=12):
+        out = []
+        for it in items:
+            words = it["t"].split()
+            if len(words) <= limit:
+                out.append(dict(it))
+                continue
+            span = max(0.01, it["end"] - it["start"])
+            total = len(words)
+            # even pieces, never a two-word tail: a tail that short is what the hook and
+            # the opinion pick as "the shortest line", and a hook of two words is not a hook
+            n = max(1, math.ceil(total / size))
+            base, extra = divmod(total, n)
+            idx = 0
+            for k in range(n):
+                ln = base + (1 if k < extra else 0)
+                piece = words[idx:idx + ln]
+                a = it["start"] + span * idx / total
+                b = it["start"] + span * (idx + ln) / total
+                out.append({"t": " ".join(piece), "start": round(a, 2), "end": round(b, 2)})
+                idx += ln
+        return out
+
+    sents = split_long(sents)
     if len(sents) < 5 and not any(re.search(r"[.!\u061f?\u060c;:\u061b]", x["t"]) for x in sents):
         # whisper's Arabic output often carries no punctuation at all, so the sentence
         # merging above collapses a whole video into three run-on lines and the tool
@@ -416,7 +448,7 @@ def extractive_script(segs, n_beats=6):
         seg_sents = [{"t": (x.get("t") or "").strip(), "start": float(x["start"]),
                       "end": float(x["end"])} for x in segs if (x.get("t") or "").strip()]
         if len(seg_sents) > len(sents):
-            sents = seg_sents
+            sents = split_long(seg_sents)
     if len(sents) < 5:
         raise RuntimeError(
             f"this video only has {len(sents)} sentences, and a short needs at least five "
@@ -1034,7 +1066,7 @@ def condense(transcript, workdir, budget=DIGEST_BUDGET):
                   "أو ادعاء مهم كما هو:\n\n" + ch)
         try:
             d = llm_text(prompt).strip()
-        except Exception as e:
+        except (Exception, SystemExit) as e:
             log(f"digest chunk {i + 1} failed ({str(e)[:60]}), keeping its raw text")
             d = ch[:300]
         f.write_text(d, encoding="utf-8")
@@ -3282,7 +3314,16 @@ def main():
                         or os.environ.get("GROQ_API_KEY"))
         try:
             if len(transcript) > DIGEST_BUDGET + 400:
-                transcript = condense(transcript, workdir)
+                try:
+                    transcript = condense(transcript, workdir)
+                except (Exception, SystemExit) as e:
+                    # The digest is an optimisation, never a gate. A free text service that
+                    # answers 400 to a chunk used to end the whole run before the script step
+                    # ever ran, so a long video could not be made at all on a night the
+                    # provider was unhappy. Keep the full transcript and let this step decide:
+                    # if the provider still refuses, the except below builds the extractive
+                    # script from the source's own sentences instead.
+                    log(f"digest failed ({str(e)[:120]}); keeping the full transcript")
             short_title, beats = write_script(transcript, title, target, args.beats,
                                               require_figure=args.hook_figure)
             if not args.no_fact_check:
