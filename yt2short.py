@@ -78,7 +78,9 @@ def http_get(url, timeout=90, headers=None):
 
 def http_post(url, payload, headers, timeout=120):
     req = urllib.request.Request(url, data=json.dumps(payload).encode(),
-                                 headers={"Content-Type": "application/json", **headers})
+                                 headers={"Content-Type": "application/json",
+                                          "User-Agent": "Mozilla/5.0",
+                                          **headers})
     with urllib.request.urlopen(req, timeout=timeout) as r:
         return r.read()
 
