@@ -39,7 +39,9 @@ def flag(name):
         return False
 
 
-HOSTED = flag("YT2SHORT_HOSTED")
+# This entry point exists to be hosted, so the hosted wording is the default: on a server
+# the old caption ("the video never leaves this machine") would simply be false.
+HOSTED = flag("YT2SHORT_HOSTED") or not flag("YT2SHORT_LOCAL")
 LINK_DISABLED = flag("YT2SHORT_LINK_DISABLED")
 VOICE = os.environ.get("YT2SHORT_VOICE", "ar-IQ-BasselNeural")
 
