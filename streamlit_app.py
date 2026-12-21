@@ -115,7 +115,12 @@ def run_job(source_args, duration, box):
     lines = []
     proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                             text=True, encoding="utf-8", errors="replace",
-                            cwd=str(BASE), env={**os.environ, "PYTHONUTF8": "1"})
+                            cwd=str(BASE),
+                            env={**os.environ, "PYTHONUTF8": "1",
+                                 # a hosted box has ~1 GB: the medium model cannot fit, and the
+                                 # pipeline would spend a minute failing before trying small
+                                 "YT2SHORT_WHISPER_MODEL":
+                                     os.environ.get("YT2SHORT_WHISPER_MODEL", "small")})
     for line in proc.stdout:
         lines.append(line.rstrip())
         box.write(f"**{arabic_step(line)}**  \n`{line.strip()[:140]}`")

@@ -11,4 +11,4 @@ opencv-python-headless>=4.9
 faster-whisper>=1.0.3
 # faster-whisper opens audio through PyAV; older av has no metadata_errors argument and
 # dies with TypeError: open() got an unexpected keyword argument (seen on a fresh host)
-av>=16.0.0
+av==17.1.0
