@@ -3889,6 +3889,22 @@ def main():
                             break
             except Exception as e:
                 log(f"hook card probe failed ({str(e)[:60]})")
+        # A cut placed outside the footage that passed the scan can never pass the gate:
+        # the scan verified 8s-70s of a 75s source, the script aligned a beat to 0.0s, and
+        # every cut then died as "no passing moment" - the render refused a video that was
+        # fine. Keep the cut points inside what was actually verified.
+        if stretch:
+            _s0, _s1 = float(stretch[0]), float(stretch[1])
+            _hi = max(_s0, _s1 - 3.0)
+            _moved = []
+            for _k, _t in enumerate(starts):
+                _c = round(min(max(float(_t), _s0), _hi), 2)
+                if _c != round(float(_t), 2):
+                    _moved.append(f"{float(_t):.1f}->{_c:.1f}")
+                starts[_k] = _c
+            if _moved:
+                log(f"cut points moved inside the verified footage "
+                    f"({_s0:.1f}s-{_s1:.1f}s): {', '.join(_moved)}")
         log(f"source is {src_dur:.0f}s, cutting {len(starts)} clips at "
             f"{', '.join(f'{t:.1f}s' for t in starts)}")
     else:
