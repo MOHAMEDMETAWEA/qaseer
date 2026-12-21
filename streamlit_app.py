@@ -123,10 +123,12 @@ def run_job(source_args, duration, box):
                                      os.environ.get("YT2SHORT_WHISPER_MODEL", "small")})
     for line in proc.stdout:
         lines.append(line.rstrip())
+        # the host's own log keeps the whole pipeline run, not just the tail the page shows
+        print("pipeline:", line.rstrip()[:400], flush=True)
         box.write(f"**{arabic_step(line)}**  \n`{line.strip()[:140]}`")
     code = proc.wait()
     if code != 0 or not out.exists():
-        tail = " | ".join(x.strip() for x in lines[-10:])[:900]
+        tail = " | ".join(x.strip() for x in lines[-40:])[:1800]
         print("qaseer job failed:", tail, flush=True)
         raise RuntimeError(f"{friendly(lines)}\n\n({tail})")
     return out
