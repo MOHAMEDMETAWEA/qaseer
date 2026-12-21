@@ -3023,8 +3023,14 @@ def assemble(segments, narration, ass_path, out_path):
         pad = nar_dur - base_dur + 0.30
         log(f"base video {base_dur:.1f}s is shorter than the narration {nar_dur:.1f}s: "
             f"holding the last frame for {pad:.1f}s")
+    # FFmpeg's filter syntax uses ':' as an option separator.  A Windows drive
+    # letter therefore has to be escaped (and backslashes normalised), otherwise
+    # a perfectly valid C:\\...\\captions.ass path is parsed as a broken filter.
+    def filter_path(path):
+        return str(Path(path).resolve()).replace("\\", "/").replace(":", "\\:")
+
     vf = ((f"tpad=stop_mode=clone:stop_duration={pad:.2f}," if pad > 0 else "")
-          + f"ass={Path(ass_path).resolve()}:fontsdir={Path(__file__).resolve().parent},"
+          + f"ass=filename='{filter_path(ass_path)}':fontsdir='{filter_path(Path(__file__).parent)}',"
             f"fade=t=in:st=0:d=0.25")
     # the final encode runs in a fresh process: this 2 GB box kills the encoder (rc=-9)
     # when it runs beside the speech models the script and karaoke steps leave resident
