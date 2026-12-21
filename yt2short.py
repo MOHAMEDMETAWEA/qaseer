@@ -1880,6 +1880,7 @@ def build_captions(beats, voices, start_offset):
 CAP_FONT_PATH = os.environ.get(
     "YT2SHORT_FONT", str(Path(__file__).resolve().parent / "NotoSansArabic.ttf"))
 REJECTS = []
+REJECT_WHY = []      # why each cut was rejected: the gate's message has to say which
 YAW_MAX = 0.60          # nose offset / eye distance; measured: frontal 0.2-0.35,
                         # 3/4 turn 0.6-0.85, profile 1.4-2.6, so 0.5 splits them.
                         # Scanning a candidate stretch may use this looser value.
@@ -4091,6 +4092,7 @@ def main():
                             render_video_segment(source, t, segdur, trial, probe_dir=workdir)
                         except Exception as e:
                             REJECTS.append(1)
+                            REJECT_WHY.append(f"cut {i} at {t:.0f}s did not render: {str(e)[:90]}")
                             log(f"cut {i} at {t:.0f}s rejected ({str(e)[:40]})")
                             trial.unlink(missing_ok=True)
                             continue
@@ -4115,6 +4117,8 @@ def main():
                                 (workdir / f"try_{i}_{k}.mp4").unlink(missing_ok=True)
                             break
                         REJECTS.append(1)
+                        REJECT_WHY.append(f"cut {i} at {t:.0f}s failed the frame gate "
+                                          f"(face_h={_fh:.2f}, yaw={_ff:.2f})")
                         log(f"cut {i} at {t:.0f}s rejected "
                             f"(face_h={_fh:.2f}, yaw={_ff:.2f})")
                         trial.unlink(missing_ok=True)
@@ -4164,11 +4168,21 @@ def main():
     if pending_repair:
         donors = [pth for _j, pth in accepted if pth is not None]
         if not donors:
+            # One sentence used to cover two different failures, and it recommended a flag
+            # the caller had often already passed. Say which one it was, with the reason the
+            # cuts were rejected, so the next person does not chase the wrong thing.
+            why = "; ".join(REJECT_WHY[:3]) or "no reason was recorded"
+            if FOOTAGE_MODE == "visual":
+                raise RuntimeError(
+                    f"no cut could be rendered from this video ({why}). Nothing was "
+                    f"rendered and no file was written. The footage mode is visual, so a "
+                    f"missing face is not the cause: ffmpeg could not produce a usable cut "
+                    f"from the source at the timestamps the script asked for.")
             raise RuntimeError(
-                "no cut in this video passed the frame gate: no stretch of the footage\n"
-                "has a usable frontal face, so there is nothing honest to cut. Nothing\n"
-                "was rendered and no file was written. Use footage where a person faces\n"
-                "the camera, or pass --footage visual for b-roll with no presenter.")
+                f"no cut passed the face gate: the footage has no usable frontal face "
+                f"({why}). Nothing was rendered and no file was written. Use footage where "
+                f"a person faces the camera, or pass --footage visual for b-roll with no "
+                f"presenter.")
         for seg in pending_repair:
             shutil.copyfile(donors[0], seg)
         log(f"{len(pending_repair)} cut(s) share the first passing cut")
