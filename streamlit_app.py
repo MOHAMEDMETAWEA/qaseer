@@ -27,8 +27,20 @@ import streamlit as st
 
 BASE = Path(__file__).resolve().parent
 PIPELINE = BASE / "yt2short.py"
-HOSTED = os.environ.get("YT2SHORT_HOSTED") == "1"
-LINK_DISABLED = os.environ.get("YT2SHORT_LINK_DISABLED") == "1"
+
+
+def flag(name):
+    """Streamlit Community Cloud hands configuration over as secrets, not env vars."""
+    if os.environ.get(name) == "1":
+        return True
+    try:
+        return str(st.secrets.get(name, "")).strip() in ("1", "true", "True")
+    except Exception:
+        return False
+
+
+HOSTED = flag("YT2SHORT_HOSTED")
+LINK_DISABLED = flag("YT2SHORT_LINK_DISABLED")
 VOICE = os.environ.get("YT2SHORT_VOICE", "ar-IQ-BasselNeural")
 
 NOTICE_LINK_OFF = ("لينك يوتيوب مش متاح على النسخة دي دلوقتي، لأن يوتيوب بيرفض التحميل من "
@@ -107,7 +119,9 @@ def run_job(source_args, duration, box):
         box.write(f"**{arabic_step(line)}**  \n`{line.strip()[:140]}`")
     code = proc.wait()
     if code != 0 or not out.exists():
-        raise RuntimeError(friendly(lines))
+        tail = " | ".join(x.strip() for x in lines[-3:])[:400]
+        print("qaseer job failed:", tail, flush=True)
+        raise RuntimeError(f"{friendly(lines)}\n\n({tail})")
     return out
 
 
