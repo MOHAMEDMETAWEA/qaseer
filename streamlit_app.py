@@ -126,7 +126,7 @@ def run_job(source_args, duration, box):
         box.write(f"**{arabic_step(line)}**  \n`{line.strip()[:140]}`")
     code = proc.wait()
     if code != 0 or not out.exists():
-        tail = " | ".join(x.strip() for x in lines[-3:])[:400]
+        tail = " | ".join(x.strip() for x in lines[-10:])[:900]
         print("qaseer job failed:", tail, flush=True)
         raise RuntimeError(f"{friendly(lines)}\n\n({tail})")
     return out
