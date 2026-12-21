@@ -1,0 +1,171 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""
+streamlit_app.py - the same tool behind a Streamlit page.
+
+Streamlit Community Cloud is the one free host that does not ask for a card, and it
+lets a repo install apt packages (packages.txt), which is how ffmpeg gets in. The
+pipeline is not re-implemented: every job is the same `yt2short.py` command app.py and
+gradio_app.py run, streamed into the page as it works.
+
+Environment (same names everywhere):
+    YT2SHORT_HOSTED=1          the page runs on a server, not on the visitor's machine
+    YT2SHORT_LINK_DISABLED=1   YouTube fetch is off: say so in Arabic, upload only
+    YT2SHORT_VOICE=...         any edge-tts voice, default ar-IQ-BasselNeural
+    YT2SHORT_WHISPER_MODEL=... transcription model, default small
+"""
+
+import os
+import subprocess
+import sys
+import tempfile
+import time
+import uuid
+from pathlib import Path
+
+import streamlit as st
+
+BASE = Path(__file__).resolve().parent
+PIPELINE = BASE / "yt2short.py"
+HOSTED = os.environ.get("YT2SHORT_HOSTED") == "1"
+LINK_DISABLED = os.environ.get("YT2SHORT_LINK_DISABLED") == "1"
+VOICE = os.environ.get("YT2SHORT_VOICE", "ar-IQ-BasselNeural")
+
+NOTICE_LINK_OFF = ("لينك يوتيوب مش متاح على النسخة دي دلوقتي، لأن يوتيوب بيرفض التحميل من "
+                   "سيرفرات الاستضافة. نزّل الفيديو من جهازك وارفعه من التبويب التاني — "
+                   "كل الخطوات التانية شغالة زي ما هي.")
+NOTE_UPLOAD_HOSTED = ("الفيديو بيترفع على السيرفر ده وبيتعالج عليه، والملفات بتتمسح بعد ما "
+                      "الشورت يخلص. خطوة كتابة السكربت فقط بتبعت تفريغ الكلام النصي لخدمة "
+                      "كتابة مجانية على النت.")
+NOTE_UPLOAD_LOCAL = ("الفيديو بيتعالج على الجهاز ده. خطوة كتابة السكربت فقط تبعت تفريغ الكلام "
+                     "النصي لخدمة كتابة مجانية على النت؛ الفيديو نفسه لا يُرفع.")
+
+STEPS = {
+    "pulling transcript": "بنقرا الفيديو",
+    "transcript loaded": "بنقرا الفيديو",
+    "writing the arabic script": "بنكتب السكربت",
+    "synthesising the voice": "بنسجّل الصوت",
+    "narration:": "بنسجّل الصوت",
+    "scanned": "بنقطّع المشاهد",
+    "cutting": "بنقطّع المشاهد",
+    "karaoke": "بنظبط الترجمة",
+    "caption": "بنظبط الترجمة",
+    "assembling": "بنجمّع الفيديو",
+    "qa:": "بنجمّع الفيديو",
+}
+
+FRIENDLY = [
+    ("could not hear enough speech|no subtitle|no captions",
+     "الفيديو ده مفيهوش كلام مفهوم أقدر أشتغل عليه."),
+    ("sign in to confirm|confirm you", "يوتيوب طلب تحقق بشري للفيديو ده. جرّب فيديو تاني."),
+    ("usable sentences|fewer than five",
+     "الفيديو ده كلامه قليل أوي عشان يطلع منه شورت. جرّب فيديو أطول."),
+    ("no usable stretch|frontal footage",
+     "مش لاقي لقطة ثابتة للوش في الفيديو ده. جرّب فيديو فيه متكلم قدام الكاميرا."),
+    ("script provider|free limit|rate limit|429",
+     "خدمة كتابة السكربت مشغولة دلوقتي. استنى دقيقة وجرّب تاني."),
+    ("ffmpeg", "حصلت مشكلة في تركيب الفيديو. جرّب تاني."),
+]
+
+
+def arabic_step(line):
+    low = (line or "").lower()
+    for needle, label in STEPS.items():
+        if needle in low:
+            return label
+    return "شغالين…"
+
+
+def friendly(lines):
+    import re
+    text = "\n".join(lines).lower()
+    for pattern, msg in FRIENDLY:
+        if re.search(pattern, text):
+            return msg
+    return "حصلت مشكلة وأنا بصنع الشورت. جرّب تاني، ولو اتكررت جرّب فيديو تاني."
+
+
+def run_job(source_args, duration, box):
+    job_id = uuid.uuid4().hex[:10]
+    wd = Path(tempfile.gettempdir()) / "qaseer_streamlit" / job_id
+    wd.mkdir(parents=True, exist_ok=True)
+    out = wd / "short.mp4"
+    cmd = [sys.executable, str(PIPELINE)] + source_args + [
+        "--duration", str(int(duration)),
+        "--source-clips",
+        "--framing", "facecrop",
+        "--voice", VOICE,
+        "--workdir", str(wd),
+        "-o", str(out),
+    ]
+    lines = []
+    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                            text=True, encoding="utf-8", errors="replace",
+                            cwd=str(BASE), env={**os.environ, "PYTHONUTF8": "1"})
+    for line in proc.stdout:
+        lines.append(line.rstrip())
+        box.write(f"**{arabic_step(line)}**  \n`{line.strip()[:140]}`")
+    code = proc.wait()
+    if code != 0 or not out.exists():
+        raise RuntimeError(friendly(lines))
+    return out
+
+
+st.set_page_config(page_title="قصير — من فيديو طويل لشورت جاهز", layout="centered")
+st.markdown("""
+<style>
+  @import url('https://fonts.googleapis.com/css2?family=Cairo:wght@400;700&display=swap');
+  html, body, [class*="css"] {font-family: 'Cairo', system-ui, sans-serif;}
+  .block-container {max-width: 720px; padding-top: 2rem;}
+  h1, h2, h3, p, label, div {text-align: right; direction: rtl;}
+  .stButton>button {width: 100%; font-weight: 700; font-size: 17px; padding: .8rem;}
+  .notice {background: rgba(255,193,7,.12); border: 1px solid rgba(255,193,7,.35);
+           color: #8a6d1a; border-radius: 12px; padding: 10px 14px; font-size: 14px;}
+</style>
+""", unsafe_allow_html=True)
+
+st.title("قصير")
+st.caption("فيديو داخل، شورت رأسي ١٠٨٠×١٩٢٠ بترجمة عربية محروقة وصوت عراقي خارج.")
+
+if LINK_DISABLED:
+    st.markdown(f'<div class="notice">{NOTICE_LINK_OFF}</div>', unsafe_allow_html=True)
+
+kind = st.radio("المصدر", ["ارفع الفيديو", "لينك يوتيوب"], horizontal=True,
+                index=0 if LINK_DISABLED else 0)
+uploaded = None
+url = ""
+if kind == "لينك يوتيوب" and not LINK_DISABLED:
+    url = st.text_input("لينك يوتيوب", placeholder="https://www.youtube.com/watch?v=...")
+else:
+    uploaded = st.file_uploader("ملف الفيديو من جهازك", type=["mp4", "mov", "mkv", "webm",
+                                                              "m4v", "mp3", "wav", "m4a"])
+st.caption(NOTE_UPLOAD_HOSTED if HOSTED else NOTE_UPLOAD_LOCAL)
+duration = st.radio("طول الشورت (ثانية)", [30, 60, 90], index=1, horizontal=True)
+
+if st.button("اصنع الشورت", type="primary"):
+    source_args = None
+    if kind == "لينك يوتيوب" and not LINK_DISABLED:
+        if not url.strip():
+            st.error("حط لينك الفيديو الأول.")
+        else:
+            source_args = [url.strip() if url.strip().startswith("http")
+                           else "https://" + url.strip()]
+    else:
+        if uploaded is None:
+            st.error("اختار ملف الفيديو الأول.")
+        else:
+            tmp = Path(tempfile.gettempdir()) / f"upload_{uuid.uuid4().hex[:8]}{Path(uploaded.name).suffix}"
+            tmp.write_bytes(uploaded.getbuffer())
+            source_args = ["--file", str(tmp)]
+    if source_args:
+        with st.status("بنجهّز الشغل…", expanded=True) as box:
+            try:
+                out = run_job(source_args, duration, box)
+            except Exception as e:
+                box.update(label="حصلت مشكلة", state="error")
+                st.error(str(e))
+            else:
+                box.update(label="خلصنا. الشورت جاهز تحت.", state="complete")
+                st.video(str(out))
+                st.download_button("نزّل الشورت", data=out.read_bytes(),
+                                   file_name="short.mp4", mime_type="video/mp4")
