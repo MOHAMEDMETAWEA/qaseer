@@ -1,9 +1,12 @@
 @echo off
 REM انسخ الملف ده لـ config.bat واملا المفتاح.
-REM من غيره الأداة بتاخد السكربت من كلام الفيديو نفسه.
+REM من غيره الأداة تستخدم مولّدًا مجانيًا؛ المفتاح أسرع وأكثر اعتمادية.
 set OPENAI_API_KEY=ضع_المفتاح_هنا
 set OPENAI_BASE_URL=https://openrouter.ai/api/v1
 set OPENAI_MODEL=nvidia/nemotron-3.5-super-vl:free
+REM لو عندك Groq للتشغيل الداخلي فقط، استخدمه بدل OpenAI/OpenRouter:
+REM set GROQ_API_KEY=ضع_المفتاح_هنا
+REM set GROQ_MODEL=llama-3.3-70b-versatile
 REM الصوت الافتراضي عراقي. غيّره لو عايز لهجة تانية.
 set YT2SHORT_VOICE=ar-IQ-BasselNeural
 REM --- التفريغ الصوتي (الترانسكريبت) ---

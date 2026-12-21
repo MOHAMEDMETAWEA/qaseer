@@ -42,9 +42,10 @@ if os.environ.get("OPENAI_API_KEY"):
     os.environ.setdefault("OPENAI_MODEL", "nvidia/nemotron-3.5-super-vl:free")
     os.environ.setdefault("YT2SHORT_LLM_EXTRA",
                           '{"reasoning":{"enabled":false},"max_tokens":2000}')
-    os.environ.setdefault("YT2SHORT_SCRIPT_MODE", "llm")
-else:
-    os.environ.setdefault("YT2SHORT_SCRIPT_MODE", "extractive")
+# llm_text prefers a supplied Groq, Gemini, or OpenAI-compatible key. Without one,
+# it uses the project's keyless public writing fallback rather than silently turning
+# the promised Iraqi script into a transcript montage.
+os.environ.setdefault("YT2SHORT_SCRIPT_MODE", "llm")
 MAX_CONCURRENT = int(os.environ.get("YT2SHORT_MAX_JOBS", "2"))
 JOB_TTL = 3 * 3600
 
@@ -165,7 +166,7 @@ def run_pipeline(job_id, kind, source, duration, phase="full", script_path=None)
         "--workdir", str(wd),
         "-o", str(out),
     ]
-    if os.environ.get("YT2SHORT_SCRIPT_MODE", "extractive").lower() == "extractive":
+    if os.environ.get("YT2SHORT_SCRIPT_MODE", "llm").lower() == "extractive":
         common += ["--extractive"]
     vd = os.environ.get("YT2SHORT_VOICE_DIR", "").strip()
     if vd and Path(vd).is_dir() and list(Path(vd).glob("line_*.wav")):
@@ -191,36 +192,47 @@ def run_pipeline(job_id, kind, source, duration, phase="full", script_path=None)
             proc = subprocess.Popen(
                 cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                 text=True, encoding="utf-8", errors="replace", cwd=str(BASE),
+                env={**os.environ, "PYTHONUTF8": "1", "PYTHONIOENCODING": "utf-8"},
             )
             for line in proc.stdout:
                 lf.write(line)
                 lf.flush()
                 tail.append(line.rstrip())
                 tail[:] = tail[-60:]
-                if phase == "script" and line.lstrip().startswith("{"):
-                    job.setdefault("_json", []).append(line)
                 low = line.lower()
                 for marker, idx, pct in STAGE_MARKERS:
                     if marker in low:
                         set_stage(job, idx, pct)
                         break
             code = proc.wait()
+        if phase == "script":
+            sf = wd / "script.json"
+            if code != 0 or not sf.exists():
+                job["status"] = "error"
+                job["error"] = friendly("\n".join(tail))
+                return
+            try:
+                data = json.loads(sf.read_text(encoding="utf-8"))
+                beats = data.get("beats") or []
+                if not beats:
+                    job["status"] = "error"
+                    job["error"] = friendly("could not get a usable script")
+                    return
+                job["script"] = beats
+                job["title"] = data.get("title") or "الشورت بتاعك"
+                job["words"] = sum(len((b.get("say") or "").split()) for b in beats)
+                job["percent"] = 100
+                job["status"] = "done"
+            except Exception:
+                job["status"] = "error"
+                job["error"] = friendly("could not get a usable script")
+            return
         if code != 0 or not out.exists():
             job["status"] = "error"
             job["error"] = friendly("\n".join(tail))
             return
         job["percent"] = 100
         job["status"] = "done"
-        if phase == "script":
-            raw = "".join(job.pop("_json", []))
-            try:
-                data = json.loads(raw)
-                job["script"] = data.get("beats") or []
-                job["title"] = data.get("title")
-                job["words"] = data.get("words")
-            except Exception:
-                job["script"] = []
-            return
         job["path"] = str(out)
         job["title"] = title_of(wd)
     except Exception:
@@ -361,14 +373,22 @@ async def api_render(payload: dict):
         return JSONResponse({"error": "الشغل ده مش موجود."}, status_code=404)
     if not isinstance(beats, list) or len(beats) < 3:
         return JSONResponse({"error": "السكربت فاضي أو ناقص."}, status_code=400)
-    clean = []
+    raw_beats = []
     for b in beats:
         say = (b.get("say") or "").strip()
         if not say:
             continue
-        clean.append({"say": say, "visual": (b.get("visual") or "a person talking to camera").strip()})
-    if len(clean) < 3:
+        raw_beats.append((say, (b.get("role") or "").strip().lower(),
+                          (b.get("visual") or "a person talking to camera").strip()))
+    if len(raw_beats) < 3:
         return JSONResponse({"error": "السكربت فاضي أو ناقص."}, status_code=400)
+    clean = []
+    valid_roles = {"hook", "clip", "analysis", "opinion"}
+    n = len(raw_beats)
+    for i, (say, role, visual) in enumerate(raw_beats):
+        if role not in valid_roles or (i == 0 and role != "hook") or (i == 1 and role != "clip") or (i == n - 1 and role != "opinion") or (0 < i < n - 1 and i != 1 and role != "analysis"):
+            role = "hook" if i == 0 else ("clip" if i == 1 else ("opinion" if i == n - 1 else "analysis"))
+        clean.append({"say": say, "role": role, "visual": visual})
     new_id = uuid.uuid4().hex[:12]
     wd = workdir_for(new_id)
     script_path = wd / "script_approved.json"
@@ -538,7 +558,7 @@ PAGE = r"""<!doctype html>
   </header>
 
   <h1>حط لينك الفيديو، وخد <span>شورت جاهز</span> في دقايق</h1>
-  <p class="sub">بنقرا الفيديو، وبناخد السكربت من كلام الفيديو نفسه (مفيش موديل بيكتبه)، بنسجّل صوت عربي، وبنقطّع المشاهد ونحط الترجمة. الناتج فيديو رأسي ٩:١٦ من ٣٠ ثانية لـ ٩٠ ثانية، جاهز تنزّله وتنشره.</p>
+  <p class="sub">بنقرا الفيديو، وبنكتب منه سكربت عراقي قصير ومشوق، بنسجّل صوت عراقي، وبنقطّع المشاهد ونحط الترجمة. الناتج فيديو رأسي ٩:١٦ من ٣٠ ثانية لـ ٩٠ ثانية، جاهز تنزّله وتنشره.</p>
 
   <div class="card">
     <div id="urlbox" style="display:none">
@@ -567,7 +587,7 @@ PAGE = r"""<!doctype html>
       <input id="file" type="file" accept="video/*,audio/*">
       <div class="hint" id="fname" style="margin-top:8px"></div>
     </div>
-    <div class="hint" id="srcnote">الملف بيتعالج على الجهاز ده، ومش بيتبعت لأي سيرفر.</div>
+    <div class="hint" id="srcnote">الفيديو بيتعالج على الجهاز ده. خطوة كتابة السكربت فقط تبعت تفريغ الكلام النصي لخدمة كتابة مجانية على النت؛ الفيديو نفسه لا يُرفع.</div>
 
     <button class="go" id="go">اصنع الشورت</button>
     <div class="hint">من غير تسجيل ولا اشتراك. الفيديو لازم يكون فيه كلام مفهوم.</div>
@@ -599,6 +619,7 @@ PAGE = r"""<!doctype html>
 <script>
 const STEPS = __STEPS__;
 let duration = 45, jobId = null, timer = null, approvalMode = false, approvedBeats = null;
+const $ = id => document.getElementById(id);
 
 document.querySelectorAll('#len button').forEach(b => b.onclick = () => {
   document.querySelectorAll('#len button').forEach(x => x.classList.remove('on'));
@@ -613,15 +634,13 @@ document.querySelectorAll('#src button').forEach(b => b.onclick = () => {
   $('urlbox').style.display = up ? 'none' : '';
   $('filebox').style.display = up ? '' : 'none';
   $('srcnote').textContent = up
-    ? 'الملف بيتعالج على الجهاز ده، ومش بيتبعت لأي سيرفر.'
+    ? 'الفيديو بيتعالج على الجهاز ده. خطوة كتابة السكربت فقط تبعت تفريغ الكلام النصي لخدمة كتابة مجانية على النت؛ الفيديو نفسه لا يُرفع.'
     : 'اللينك بنجرب نجيبه؛ ولو الموقع رفض، نزّل الفيديو بنفسك وارفعه من التبويب التاني.';
 });
 $('file').onchange = () => {
   const f = $('file').files[0];
   $('fname').textContent = f ? f.name + ' — ' + (f.size / 1048576).toFixed(1) + ' ميجا' : '';
 };
-
-const $ = id => document.getElementById(id);
 
 function renderSteps(step, status){
   const ol = $('steps'); ol.innerHTML = '';
@@ -675,6 +694,7 @@ async function poll(){
 $('go').onclick = async () => {
   $('err').classList.remove('show');
   $('done').classList.remove('show');
+  $('scriptbox').classList.remove('show');
   let r, d;
   if(source === 'upload'){
     const f = $('file').files[0];
@@ -692,7 +712,7 @@ $('go').onclick = async () => {
     $('go').disabled = true; $('go').textContent = 'بنجهّز…';
     $('panel').classList.add('show'); $('fill').style.width = '2%'; $('pctnum').textContent = '0%';
     renderSteps(0, 'running');
-    r = await fetch('/api/start', {
+    r = await fetch('/api/script', {
       method:'POST', headers:{'Content-Type':'application/json'},
       body: JSON.stringify({url, duration})
     });
@@ -711,6 +731,7 @@ $('approve').onclick = async () => {
   if(lines.length < 3){ fail('السكربت قصير أوي، لازم ٣ جمل على الأقل.'); return; }
   const beats = lines.map((say, i) => ({
     say,
+    role: i === 0 ? 'hook' : (i === 1 ? 'clip' : (i === lines.length - 1 ? 'opinion' : 'analysis')),
     visual: (approvedBeats && approvedBeats[i] && approvedBeats[i].visual) ||
             'a person talking to camera, vertical composition, photorealistic'
   }));

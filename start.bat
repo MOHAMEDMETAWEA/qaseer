@@ -34,7 +34,7 @@ if not exist "%PY%" (
     exit /b 1
   )
   REM اسمح للفولدر إنه يشوف المكتبات اللي هتتثبت، وشغّل site
-  powershell -NoProfile -Command "$p=Get-ChildItem '%RT%' -Filter '*._pth' | Select-Object -First 1; if($p){ $t=Get-Content $p.FullName; if(-not ($t -match '^import site')){ $t += 'Lib\site-packages'; $t += 'import site' }; $t = $t -replace '^#\s*import site','import site'; Set-Content -Path $p.FullName -Value $t -Encoding ASCII }"
+  powershell -NoProfile -Command "$p=Get-ChildItem '%RT%' -Filter '*._pth' | Select-Object -First 1; if($p){ $t=Get-Content $p.FullName; if(-not ($t -match '^\.\.$')){ $t = @('..') + $t }; if(-not ($t -match '^import site')){ $t += 'Lib\site-packages'; $t += 'import site' }; $t = $t -replace '^#\s*import site','import site'; Set-Content -Path $p.FullName -Value $t -Encoding ASCII }"
   echo        بنجهّز pip...
   powershell -NoProfile -ExecutionPolicy Bypass -Command "try{$ProgressPreference='SilentlyContinue'; Invoke-WebRequest -Uri 'https://bootstrap.pypa.io/get-pip.py' -OutFile '%DL%\get-pip.py' -UseBasicParsing}catch{exit 1}"
   if errorlevel 1 (
