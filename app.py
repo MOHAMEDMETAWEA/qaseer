@@ -33,6 +33,12 @@ from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
 BASE = Path(__file__).resolve().parent
 PIPELINE = BASE / "yt2short.py"
 TEST_MODE = os.environ.get("YT2SHORT_TEST_MODE") == "1"
+# The public demo runs on a server, not on the visitor's machine, and on some hosts
+# YouTube refuses the fetch outright. Both facts are said on the page instead of being
+# discovered by the visitor when the button fails.
+HOSTED = os.environ.get("YT2SHORT_HOSTED") == "1"
+LINK_DISABLED = os.environ.get("YT2SHORT_LINK_DISABLED") == "1"
+DEFAULT_SOURCE = "upload" if LINK_DISABLED else os.environ.get("YT2SHORT_DEFAULT_SOURCE", "upload")
 
 # The free OpenAI-compatible model that writes Arabic. Reasoning models spend every
 # token thinking and return empty content unless they are told to stop, so the extra
@@ -594,6 +600,7 @@ PAGE = r"""<!doctype html>
 <body>
 <div class="wrap">
   __TESTBAR__
+  __LINKBAR__
   <header>
     <div class="mark">ق</div>
     <div class="brand">قصير<small>من فيديو طويل لشورت جاهز للنشر</small></div>
@@ -612,8 +619,8 @@ PAGE = r"""<!doctype html>
       <div>
         <label>المصدر</label>
         <div class="seg" id="src">
-          <button type="button" class="on" data-v="upload">ارفع الفيديو</button>
-          <button type="button" data-v="link">لينك يوتيوب</button>
+          <button type="button" data-v="upload">ارفع الفيديو</button>
+          <button type="button" data-v="link" __LINKATTR__>لينك يوتيوب</button>
         </div>
       </div>
       <div>
@@ -630,7 +637,7 @@ PAGE = r"""<!doctype html>
       <input id="file" type="file" accept="video/*,audio/*">
       <div class="hint" id="fname" style="margin-top:8px"></div>
     </div>
-    <div class="hint" id="srcnote">الفيديو بيتعالج على الجهاز ده. خطوة كتابة السكربت فقط تبعت تفريغ الكلام النصي لخدمة كتابة مجانية على النت؛ الفيديو نفسه لا يُرفع.</div>
+    <div class="hint" id="srcnote">__UPLOADNOTE__</div>
 
     <button class="go" id="go">اصنع الشورت</button>
     <div class="hint">من غير تسجيل ولا اشتراك. الفيديو لازم يكون فيه كلام مفهوم.</div>
@@ -662,6 +669,8 @@ PAGE = r"""<!doctype html>
 
 <script>
 const STEPS = __STEPS__;
+const UPLOAD_NOTE = __UPLOADNOTE_JS__;
+const LINK_NOTE = __LINKNOTE_JS__;
 let duration = 60, jobId = null, timer = null, approvalMode = false, approvedBeats = null;
 const $ = id => document.getElementById(id);
 
@@ -670,16 +679,14 @@ document.querySelectorAll('#len button').forEach(b => b.onclick = () => {
   b.classList.add('on'); duration = +b.dataset.v;
 });
 
-let source = 'upload';
+let source = '__DEFAULT_SOURCE__';
 document.querySelectorAll('#src button').forEach(b => b.onclick = () => {
   document.querySelectorAll('#src button').forEach(x => x.classList.remove('on'));
   b.classList.add('on'); source = b.dataset.v;
   const up = source === 'upload';
   $('urlbox').style.display = up ? 'none' : '';
   $('filebox').style.display = up ? '' : 'none';
-  $('srcnote').textContent = up
-    ? 'الفيديو بيتعالج على الجهاز ده. خطوة كتابة السكربت فقط تبعت تفريغ الكلام النصي لخدمة كتابة مجانية على النت؛ الفيديو نفسه لا يُرفع.'
-    : 'اللينك بنجرب نجيبه؛ ولو الموقع رفض، نزّل الفيديو بنفسك وارفعه من التبويب التاني.';
+  $('srcnote').textContent = up ? UPLOAD_NOTE : LINK_NOTE;
 });
 $('file').onchange = () => {
   const f = $('file').files[0];
@@ -828,7 +835,26 @@ if (_q === 'progress'){
 </html>
 """
 
+UPLOAD_NOTE = ("الفيديو بيترفع على السيرفر ده وبيتعالج عليه، والملفات بتتمسح بعد ما الشورت "
+               "يخلص. خطوة كتابة السكربت فقط بتبعت تفريغ الكلام النصي لخدمة كتابة مجانية "
+               "على النت.") if HOSTED else (
+               "الفيديو بيتعالج على الجهاز ده. خطوة كتابة السكربت فقط تبعت تفريغ الكلام النصي "
+               "لخدمة كتابة مجانية على النت؛ الفيديو نفسه لا يُرفع.")
+LINK_NOTE = ("لينك يوتيوب مش متاح على النسخة دي دلوقتي؛ نزّل الفيديو من جهازك وارفعه من "
+             "التبويب التاني.") if LINK_DISABLED else (
+             "اللينك بنجرب نجيبه؛ ولو الموقع رفض، نزّل الفيديو بنفسك وارفعه من التبويب التاني.")
+
 PAGE = PAGE.replace("__STEPS__", json.dumps(STEPS, ensure_ascii=False))
+PAGE = PAGE.replace("__UPLOADNOTE__", UPLOAD_NOTE)
+PAGE = PAGE.replace("__UPLOADNOTE_JS__", json.dumps(UPLOAD_NOTE, ensure_ascii=False))
+PAGE = PAGE.replace("__LINKNOTE_JS__", json.dumps(LINK_NOTE, ensure_ascii=False))
+PAGE = PAGE.replace("__DEFAULT_SOURCE__", DEFAULT_SOURCE)
+PAGE = PAGE.replace("__LINKATTR__", 'disabled title="مش متاح على النسخة دي"' if LINK_DISABLED else "")
+PAGE = PAGE.replace("__LINKBAR__",
+                    '<div class="testbar">لينك يوتيوب مش متاح على النسخة دي دلوقتي، لأن يوتيوب '
+                    'بيرفض التحميل من سيرفرات الاستضافة. نزّل الفيديو من جهازك وارفعه من '
+                    'التبويب التاني — كل الخطوات التانية شغالة زي ما هي.</div>'
+                    if LINK_DISABLED else "")
 PAGE = PAGE.replace(
     "__TESTBAR__",
     '<div class="testbar">وضع تجريبي: الصفحة دي بتعرض فيديو جاهز بدل ما تشغّل الخط كامل.</div>'
