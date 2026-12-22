@@ -181,6 +181,7 @@ if st.button("اصنع الشورت", type="primary"):
             tmp.write_bytes(uploaded.getbuffer())
             source_args = ["--file", str(tmp)]
     if source_args:
+        out = None
         with st.status("بنجهّز الشغل…", expanded=True) as box:
             try:
                 out = run_job(source_args, duration, box)
@@ -189,8 +190,13 @@ if st.button("اصنع الشورت", type="primary"):
                 st.error(str(e))
             else:
                 box.update(label="خلصنا. الشورت جاهز تحت.", state="complete")
-                st.video(str(out))
-                # no mime argument on purpose: the kwarg was renamed across Streamlit
-                # versions (mime / mime_type) and a wrong one raises TypeError after a
-                # successful render, which is the worst possible moment to lose the run
-                st.download_button("نزّل الشورت", out.read_bytes(), file_name="short.mp4")
+        # the video and the download button must live OUTSIDE the status box: a completed
+        # status box collapses, and anything rendered inside it is invisible to the client
+        # even though the file exists. First hosted run proved it - the short was made and
+        # the page showed nothing but a tick.
+        if out is not None and Path(out).exists():
+            st.video(str(out))
+            # no mime argument on purpose: the kwarg was renamed across Streamlit
+            # versions (mime / mime_type) and a wrong one raises TypeError after a
+            # successful render, which is the worst possible moment to lose the run
+            st.download_button("نزّل الشورت", out.read_bytes(), file_name="short.mp4")
