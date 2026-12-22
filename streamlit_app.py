@@ -42,7 +42,11 @@ def flag(name):
 # This entry point exists to be hosted, so the hosted wording is the default: on a server
 # the old caption ("the video never leaves this machine") would simply be false.
 HOSTED = flag("YT2SHORT_HOSTED") or not flag("YT2SHORT_LOCAL")
-LINK_DISABLED = flag("YT2SHORT_LINK_DISABLED")
+# YouTube refuses the download from a hosting IP: two different videos both came back
+# "HTTP Error 429: Too Many Requests" on the subtitle fetch, the proxy answered 403 and the
+# watch-page fallback returned non-JSON. So on a server the link path is off and the page says
+# why in Arabic, unless a later secret turns it back on once that is solved.
+LINK_DISABLED = flag("YT2SHORT_LINK_DISABLED") or (HOSTED and not flag("YT2SHORT_LINK_ENABLED"))
 VOICE = os.environ.get("YT2SHORT_VOICE", "ar-IQ-BasselNeural")
 
 NOTICE_LINK_OFF = ("لينك يوتيوب مش متاح على النسخة دي دلوقتي، لأن يوتيوب بيرفض التحميل من "
@@ -153,8 +157,8 @@ st.caption("فيديو داخل، شورت رأسي ١٠٨٠×١٩٢٠ بترج�
 if LINK_DISABLED:
     st.markdown(f'<div class="notice">{NOTICE_LINK_OFF}</div>', unsafe_allow_html=True)
 
-kind = st.radio("المصدر", ["ارفع الفيديو", "لينك يوتيوب"], horizontal=True,
-                index=0 if LINK_DISABLED else 0)
+SOURCES = ["ارفع الفيديو"] if LINK_DISABLED else ["ارفع الفيديو", "لينك يوتيوب"]
+kind = st.radio("المصدر", SOURCES, horizontal=True, index=0)
 uploaded = None
 url = ""
 if kind == "لينك يوتيوب" and not LINK_DISABLED:
@@ -194,16 +198,25 @@ if st.button("اصنع الشورت", type="primary"):
     if source_args:
         out = None
         st.session_state.short_path = None   # a new job replaces the old short, not stacks on it
+        err = None
         with st.status("بنجهّز الشغل…", expanded=True) as box:
             try:
                 out = run_job(source_args, duration, box)
             except Exception as e:
+                err = str(e)
                 box.update(label="حصلت مشكلة", state="error")
-                st.error(str(e))
             else:
                 box.update(label="خلصنا. الشورت جاهز تحت.", state="complete")
                 st.session_state.short_path = str(out)
                 st.session_state.short_label = f"{label} · {duration} ثانية"
+
+# the reason has to be readable: inside the status box it is hidden the moment the box
+# collapses, which is exactly when the client needs it
+if err:
+    st.error("ما قدرناش نطلع شورت من الفيديو ده. جرّب فيديو تاني — الأحسن واحد فيه وش "
+             "واضح وحد بيتكلم، والصوت مسموع.")
+    with st.expander("تفاصيل تقنية"):
+        st.code(err[-1500:])
 
 # rendered from session state, outside the button block and outside the status box:
 #  - outside the status box because a completed status box collapses and hides its children
