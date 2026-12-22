@@ -3140,6 +3140,87 @@ def concat_voice(voices, workdir, lead=LEAD, gap=GAP):
 
 
 # -------------------------------------------------------------------- main
+
+# ------------------------------------------------------------------ keep the source's audio
+def render_keep_audio(source, segs, target, workdir, out, framing="facecrop"):
+    """Cut the source into beats and keep the source's own sound.
+
+    The narration path replaces whatever the client's clip sounds like with a synthesized
+    voice. This path is the opposite: every beat is a stretch of the source that is actually
+    being spoken, the audio is the source's own audio from those same stretches, and the
+    captions are the words that are really said in them. No script, no voice, no alignment
+    guesswork - the caption times come from the transcript's own sentence times.
+    """
+    workdir = Path(workdir)
+    workdir.mkdir(parents=True, exist_ok=True)
+    picks, total = [], 0.0
+    for s in segs:
+        try:
+            st, en = float(s["start"]), float(s["end"])
+        except (KeyError, TypeError, ValueError):
+            continue
+        txt = (s.get("t") or s.get("text") or "").strip()
+        if en - st < 1.0 or not txt:
+            continue
+        if total + (en - st) > target + 0.75:
+            en = st + max(1.0, target - total)
+        picks.append((st, en, txt))
+        total += en - st
+        if total >= target:
+            break
+    if not picks:
+        raise RuntimeError("no usable speech found in that clip to cut from")
+
+    vf = ("scale=1080:1920:force_original_aspect_ratio=increase,crop=1080:1920,"
+          "fps=30,setsar=1")
+    parts = []
+    for i, (st, en, _txt) in enumerate(picks):
+        seg = workdir / f"ka_{i:02d}.mp4"
+        run(["ffmpeg", "-y", "-v", "error", "-ss", f"{st:.2f}", "-t", f"{en - st:.2f}",
+             "-i", str(source), "-vf", vf, "-r", "30",
+             "-c:v", "libx264", "-preset", "veryfast", "-crf", "21", "-pix_fmt", "yuv420p",
+             "-c:a", "aac", "-b:a", "160k", "-ar", "44100", "-ac", "2", str(seg)])
+        parts.append(seg)
+    log(f"keep-audio: {len(parts)} cuts, {total:.1f}s of the source's own sound")
+
+    lst = workdir / "ka_list.txt"
+    lst.write_text("".join(f"file '{p.name}'\n" for p in parts), encoding="utf-8")
+    base = workdir / "ka_base.mp4"
+    # audio must be re-encoded here, not stream-copied: every cut carries its own AAC
+    # priming, and copying them through leaves the sound a few tens of milliseconds off
+    # per join and breaks the timestamps (measured: the copied track no longer matched the
+    # source at all, while each individual cut matched it exactly)
+    run(["ffmpeg", "-y", "-v", "error", "-f", "concat", "-safe", "0", "-i", str(lst),
+         "-c:v", "copy", "-c:a", "aac", "-b:a", "160k", "-ar", "44100", "-ac", "2",
+         str(base)])
+
+    events, t = [], 0.0
+    for st, en, txt in picks:
+        d = en - st
+        lines = caption_lines(txt) or [txt]
+        share_total = sum(len(l) for l in lines) or 1
+        cur = t
+        for ln in lines:
+            dd = max(0.6, d * len(ln) / share_total)
+            events.append((cur, min(cur + dd, t + d - 0.05), ln))
+            cur += dd
+        t += d
+    ass_path = workdir / "ka_captions.ass"
+    write_ass(events, ass_path)
+    log(f"captions: {len(events)} lines")
+
+    def filter_path(path):
+        return str(Path(path).resolve()).replace("\\", "/").replace(":", "\\:")
+
+    vf2 = (f"ass=filename='{filter_path(ass_path)}':"
+           f"fontsdir='{filter_path(Path(__file__).parent)}'")
+    run(["ffmpeg", "-y", "-v", "error", "-i", str(base), "-vf", vf2,
+         "-c:v", "libx264", "-preset", "ultrafast", "-crf", "21", "-pix_fmt", "yuv420p",
+         "-c:a", "aac", "-b:a", "160k", "-ar", "44100",
+         "-movflags", "+faststart", "-shortest", str(out)])
+    return out
+
+
 def main():
     ap = argparse.ArgumentParser(description="YouTube link in, Arabic vertical short out.")
     ap.add_argument("url", nargs="?", help="YouTube link (omit when using --file)")
@@ -3170,6 +3251,9 @@ def main():
     ap.add_argument("--allow-long-hook", action="store_true",
                     help="keep a hook longer than the recommended cap instead of stopping")
     ap.add_argument("--voice-dir", help="directory of cloned line_NN.wav, one per beat")
+    ap.add_argument("--keep-audio", action="store_true",
+                    help="keep the clip's own sound: cut the spoken sentences out of the "
+                         "source and caption them, with no narration and no script")
     ap.add_argument("--extractive", action="store_true",
                     help="write no script with a model: every beat is a slice of the source")
     ap.add_argument("--hook-figure", action="store_true",
@@ -3276,6 +3360,22 @@ def main():
                         raise RuntimeError("could not hear enough speech in that video")
                     log("transcript came from the audio, not from captions")
         log(f"source: {title!r}, {len(transcript.split())} words")
+
+    # 1b. the client's own audio, when that is what was asked for
+    if args.keep_audio:
+        src_ka = local_file
+        if src_ka is None:
+            src_ka = workdir / "source.mp4"
+            if not (src_ka.exists() and src_ka.stat().st_size > 100000):
+                src_ka = Path(download_source(args.url, workdir))
+        log("keep-audio mode: the clip's own sound stays, captions come from its own words")
+        _txt_ka, _segs_ka = transcribe_timed(src_ka)
+        if not _segs_ka:
+            raise RuntimeError("could not time the speech in that clip")
+        render_keep_audio(src_ka, _segs_ka, max(30, min(90, args.duration)), workdir,
+                          Path(args.output))
+        log(f"done: {args.output}")
+        return
 
     # 2. script (reuse a script already written in this workdir)
     if args.script_file:
