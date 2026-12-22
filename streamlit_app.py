@@ -121,7 +121,7 @@ def poster_for(video_path):
     return thumb if thumb.exists() else None
 
 
-def run_job(source_args, duration, box):
+def run_job(source_args, duration, box, keep_audio=False):
     job_id = uuid.uuid4().hex[:10]
     wd = Path(tempfile.gettempdir()) / "qaseer_streamlit" / job_id
     wd.mkdir(parents=True, exist_ok=True)
@@ -134,6 +134,8 @@ def run_job(source_args, duration, box):
         "--workdir", str(wd),
         "-o", str(out),
     ]
+    if keep_audio:
+        cmd.append("--keep-audio")
     lines = []
     proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                             text=True, encoding="utf-8", errors="replace",
@@ -187,6 +189,11 @@ else:
                                                               "m4v", "mp3", "wav", "m4a"])
 st.caption(NOTE_UPLOAD_HOSTED if HOSTED else NOTE_UPLOAD_LOCAL)
 duration = st.radio("طول الشورت (ثانية)", [30, 60, 90], index=1, horizontal=True)
+# the client's own sound first: the narration replaces whatever his clip sounds like, which
+# is the first thing he complained about. The Iraqi voice stays one tap away.
+AUDIO_KEEP = "صوت الفيديو الأصلي"
+AUDIO_VOICE = "تعليق عراقي"
+audio_choice = st.radio("الصوت", [AUDIO_KEEP, AUDIO_VOICE], index=0, horizontal=True)
 
 # the finished short has to outlive a rerun. Streamlit reruns the whole script on almost any
 # interaction, so a result held only in a local variable disappears the moment the client taps
@@ -220,14 +227,16 @@ if st.button("اصنع الشورت", type="primary"):
         err = None
         with st.status("بنجهّز الشغل…", expanded=True) as box:
             try:
-                out = run_job(source_args, duration, box)
+                out = run_job(source_args, duration, box,
+                              keep_audio=(audio_choice == AUDIO_KEEP))
             except Exception as e:
                 err = str(e)
                 box.update(label="حصلت مشكلة", state="error")
             else:
                 box.update(label="خلصنا. الشورت جاهز تحت.", state="complete")
                 st.session_state.short_path = str(out)
-                st.session_state.short_label = f"{label} · {duration} ثانية"
+                _audio_word = "صوته الأصلي" if audio_choice == AUDIO_KEEP else "تعليق عراقي"
+                st.session_state.short_label = f"{label} · {duration} ثانية · {_audio_word}"
 
 # the reason has to be readable: inside the status box it is hidden the moment the box
 # collapses, which is exactly when the client needs it
