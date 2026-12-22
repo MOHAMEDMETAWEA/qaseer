@@ -50,7 +50,7 @@ LINK_DISABLED = flag("YT2SHORT_LINK_DISABLED") or (HOSTED and not flag("YT2SHORT
 VOICE = os.environ.get("YT2SHORT_VOICE", "ar-IQ-BasselNeural")
 
 NOTICE_LINK_OFF = ("لينك يوتيوب مش متاح على النسخة دي دلوقتي، لأن يوتيوب بيرفض التحميل من "
-                   "سيرفرات الاستضافة. نزّل الفيديو من جهازك وارفعه من التبويب التاني — "
+                   "سيرفرات الاستضافة. نزّل الفيديو على تليفونك وارفعه من هنا — "
                    "كل الخطوات التانية شغالة زي ما هي.")
 NOTE_UPLOAD_HOSTED = ("الفيديو بيترفع على السيرفر ده وبيتعالج عليه، والملفات بتتمسح بعد ما "
                       "الشورت يخلص. خطوة كتابة السكربت فقط بتبعت تفريغ الكلام النصي لخدمة "
@@ -157,6 +157,7 @@ st.caption("فيديو داخل، شورت رأسي ١٠٨٠×١٩٢٠ بترج�
 if LINK_DISABLED:
     st.markdown(f'<div class="notice">{NOTICE_LINK_OFF}</div>', unsafe_allow_html=True)
 
+err = None   # read after the button block, so it must exist on every page load
 SOURCES = ["ارفع الفيديو"] if LINK_DISABLED else ["ارفع الفيديو", "لينك يوتيوب"]
 kind = st.radio("المصدر", SOURCES, horizontal=True, index=0)
 uploaded = None
