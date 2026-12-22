@@ -619,15 +619,48 @@ PROXY_HOSTS = [h for h in os.environ.get("YT2SHORT_PROXY", "").split(",") if h] 
 ]
 
 
-def _proxy_get(path, timeout=45):
+def _proxy_get(path, timeout=45, tries=3):
+    """GET through the public instance, retrying what is worth retrying.
+
+    Measured 22 Dec: the instance answers 200 from a normal network and 403 from a hosting
+    IP, and a 403 does not clear on a retry. A 429 or a 5xx does, so those are retried and
+    a refusal is not - retrying a refusal only makes the client wait longer for the same
+    answer."""
+    last = None
+    for attempt in range(tries):
+        for host in PROXY_HOSTS:
+            try:
+                return http_get(f"https://{host}{path}",
+                                headers={"User-Agent": "Mozilla/5.0"}, timeout=timeout)
+            except urllib.error.HTTPError as e:
+                last = e
+                log(f"proxy {host}: HTTP {e.code}")
+            except Exception as e:
+                last = e
+                log(f"proxy {host}: {type(e).__name__} {str(e)[:60]}")
+        if attempt + 1 < tries:
+            time.sleep(3 * (attempt + 1))
+    raise RuntimeError(f"no proxy instance answered ({last})")
+
+
+def _proxy_local_download(vid, itag, path, timeout=900):
+    """Fetch the media through the instance itself instead of the signed googlevideo URL.
+
+    googlevideo signs a URL for the requester's IP; when the fetch is refused the instance's
+    own tunnel (local=true) is the second route, because those bytes leave from its address,
+    not ours."""
     last = None
     for host in PROXY_HOSTS:
-        url = f"https://{host}{path}"
+        url = f"https://{host}/latest_version?id={vid}&itag={itag}&local=true"
         try:
-            return http_get(url, headers={"User-Agent": "Mozilla/5.0"}, timeout=timeout)
+            _download_to(url, path, timeout=timeout)
+            log(f"proxy: media came through the instance tunnel ({host}, itag {itag})")
+            return True
         except Exception as e:
             last = e
-    raise RuntimeError(f"no proxy instance answered ({last})")
+            log(f"proxy tunnel {host}: {str(e)[:80]}")
+    log(f"proxy: the instance tunnel refused too ({last})")
+    return False
 
 
 def video_id_of(url):
@@ -734,7 +767,12 @@ def proxy_download(url, workdir, max_height=1080):
         except Exception:
             out.unlink(missing_ok=True)
     vtmp = workdir / "src_v.part.mp4"
-    _download_to(vids[0]["url"], vtmp)
+    try:
+        _download_to(vids[0]["url"], vtmp)
+    except Exception as e:
+        log(f"proxy: direct media fetch refused ({str(e)[:80]}), trying the instance tunnel")
+        if not _proxy_local_download(vid, vids[0].get("itag"), vtmp):
+            raise
     if auds:
         atmp = workdir / "src_a.part.m4a"
         _download_to(auds[0]["url"], atmp)
