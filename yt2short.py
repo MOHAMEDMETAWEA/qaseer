@@ -2113,18 +2113,25 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
 
 # ---------------------------------------------------------------- assembly
 def download_source(url, workdir):
-    """Download the source video so its own footage can be cut into the short."""
-    if not shutil.which("yt-dlp"):
-        raise RuntimeError("yt-dlp is required for --source-clips")
+    """Download the source video so its own footage can be cut into the short.
+
+    yt-dlp is refused from a hosting IP, so when it fails the same public instance that
+    already supplied the transcript fetches the media. Measured 22 Dec: yt-dlp rc=1 on the
+    host while the instance handed over the 1080p file in seconds."""
     out = workdir / "source.mp4"
     if out.exists() and out.stat().st_size > 100000:
         return out
-    run(["yt-dlp", "-f", "bv*[height<=1080]+ba/b[height<=1080]/b",
-         "--merge-output-format", "mp4", "--no-warnings", "-o", str(out)]
-        + cookie_args() + [url], timeout=1800)
-    if not out.exists():
-        raise RuntimeError("yt-dlp did not produce a file")
-    return out
+    if shutil.which("yt-dlp"):
+        try:
+            run(["yt-dlp", "-f", "bv*[height<=1080]+ba/b[height<=1080]/b",
+                 "--merge-output-format", "mp4", "--no-warnings", "-o", str(out)]
+                + cookie_args() + [url], timeout=1800)
+            if out.exists():
+                return out
+            log("yt-dlp produced no file, falling back to the instance")
+        except Exception as e:
+            log(f"yt-dlp download failed ({str(e)[:120]}), falling back to the instance")
+    return proxy_download(url, workdir)
 
 
 _FACE_CASCADE = None
