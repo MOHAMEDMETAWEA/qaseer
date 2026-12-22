@@ -172,7 +172,7 @@ st.markdown("""
 """, unsafe_allow_html=True)
 
 st.title("قصير")
-st.caption("فيديو داخل، شورت رأسي ١٠٨٠×١٩٢٠ بترجمة عربية محروقة وصوت عراقي خارج.")
+st.caption("فيديو داخل، شورت رأسي ١٠٨٠×١٩٢٠ بترجمة عربية محروقة، والصوت على اختيارك.")
 
 if LINK_DISABLED:
     st.markdown(f'<div class="notice">{NOTICE_LINK_OFF}</div>', unsafe_allow_html=True)
