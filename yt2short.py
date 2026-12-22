@@ -2131,7 +2131,59 @@ def download_source(url, workdir):
             log("yt-dlp produced no file, falling back to the instance")
         except Exception as e:
             log(f"yt-dlp download failed ({str(e)[:120]}), falling back to the instance")
-    return proxy_download(url, workdir)
+    try:
+        return proxy_download(url, workdir)
+    except Exception as e:
+        log(f"instance refused the media ({str(e)[:100]}), reading the watch page instead")
+        return watch_page_media(url, workdir)
+
+
+def watch_page_media(url, workdir, max_height=1080):
+    """The source media straight out of the watch page's player response.
+
+    The public instance refuses a hosting IP (403, three tries), but youtube.com serves the
+    watch page itself and that page carries the same signed media URLs an API call would
+    return. No API, no key, no third party."""
+    html = http_get(url, headers={
+        "User-Agent": ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+                       "(KHTML, like Gecko) Chrome/131.0 Safari/537.36"),
+        "Accept-Language": "en-US,en;q=0.9,ar;q=0.8",
+    }).decode("utf-8", errors="ignore")
+    m = re.search(r"ytInitialPlayerResponse\s*=\s*(\{.+?\})\s*;\s*(?:var|</script>)", html, re.S)
+    if not m:
+        raise RuntimeError("the watch page returned no player response")
+    pr = json.loads(m.group(1))
+    sd = pr.get("streamingData") or {}
+    fmts = list(sd.get("adaptiveFormats") or []) + list(sd.get("formats") or [])
+
+    def _h(f):
+        h = f.get("height")
+        if h:
+            return int(h)
+        mm = re.search(r"x(\d+)", f.get("resolution") or "")
+        return int(mm.group(1)) if mm else None
+
+    vids = [f for f in fmts if (f.get("mimeType") or "").startswith("video/mp4") and f.get("url")]
+    auds = [f for f in fmts if (f.get("mimeType") or "").startswith("audio/mp4") and f.get("url")]
+    if not vids:
+        raise RuntimeError("the watch page carried no mp4 video stream")
+    vids = [f for f in vids if (_h(f) or 9999) <= max_height] or vids
+    vids.sort(key=lambda f: (_h(f) or 0), reverse=True)
+    auds.sort(key=lambda f: f.get("bitrate") or 0, reverse=True)
+    out = workdir / "source.mp4"
+    vtmp = workdir / "wp_v.part.mp4"
+    _download_to(vids[0]["url"], vtmp)
+    if auds:
+        atmp = workdir / "wp_a.part.m4a"
+        _download_to(auds[0]["url"], atmp)
+        run(["ffmpeg", "-y", "-v", "error", "-i", str(vtmp), "-i", str(atmp),
+             "-c", "copy", "-movflags", "+faststart", str(out)])
+        vtmp.unlink(missing_ok=True)
+        atmp.unlink(missing_ok=True)
+    else:
+        vtmp.rename(out)
+    log(f"watch page: source {out.stat().st_size / 1e6:.1f} MB at {_h(vids[0])}p")
+    return out
 
 
 _FACE_CASCADE = None
