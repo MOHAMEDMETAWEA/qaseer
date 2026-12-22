@@ -28,7 +28,7 @@ import uuid
 from pathlib import Path
 
 from fastapi import FastAPI, File, Form, UploadFile
-from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Response
 
 BASE = Path(__file__).resolve().parent
 PIPELINE = BASE / "yt2short.py"
@@ -52,6 +52,42 @@ if os.environ.get("OPENAI_API_KEY"):
 # it uses the project's keyless public writing fallback rather than silently turning
 # the promised Iraqi script into a transcript montage.
 os.environ.setdefault("YT2SHORT_SCRIPT_MODE", "llm")
+# ---------------------------------------------------------------- voices ---
+# edge-tts is the default and needs nothing installed. The cloned backend is
+# optional: when its packages or its reference clip are missing the page says so
+# and the pipeline falls back to edge-tts instead of failing the job.
+def _voice_backends():
+    """What can this machine actually do? Checked without importing torch: the
+    web process must not carry a 500 MB import just to draw a button."""
+    import importlib.util
+    reasons = []
+    for mod in ("torch", "soundfile", "f5_tts", "habibi_tts"):
+        try:
+            if importlib.util.find_spec(mod) is None:
+                reasons.append(f"{mod} مش مسطّب")
+        except Exception:
+            reasons.append(f"{mod} مش مسطّب")
+    own = Path(os.environ.get("YT2SHORT_HABIBI_REF") or (BASE / "voice" / "ref.wav"))
+    example = BASE / "voice" / "ref_example.wav"
+    ref = own if own.is_file() else example
+    is_example = not own.is_file()
+    ref_env = os.environ.get("YT2SHORT_HABIBI_REF_TEXT")
+    ref_txt = (Path(ref_env) if (ref_env and Path(ref_env).is_file())
+               else (BASE / "voice" / ("ref.txt" if not is_example else "ref_example.txt")))
+    if not ref.is_file():
+        reasons.append("مفيش تسجيل مرجع في voice/ref.wav")
+    has_text = bool(ref_env and not Path(ref_env).is_file()) or (
+        ref_txt.is_file() and bool(ref_txt.read_text(encoding="utf-8").strip()))
+    if not has_text:
+        reasons.append("مفيش نص للمرجع في voice/ref.txt")
+    return {"habibi": {"ok": not reasons, "reason": "; ".join(reasons), "ref": ref.name,
+                       "example": is_example}}
+
+
+VOICES = _voice_backends()
+HABIBI = VOICES["habibi"]
+
+VOICEOVER_DIR = Path(os.environ.get("YT2SHORT_VOICEOVER_DIR") or (BASE / "voiceovers"))
 MAX_CONCURRENT = int(os.environ.get("YT2SHORT_MAX_JOBS", "2"))
 JOB_TTL = 3 * 3600
 
@@ -138,6 +174,20 @@ def valid_url(u):
     return (u, ok)
 
 
+def _voiceover_path(voice_id):
+    """A voice_id from /api/voiceover -> the folder the pipeline reads line_*.wav from."""
+    vid = str(voice_id or "").strip()
+    if not vid or not re.match(r"^[0-9a-f]{12}$", vid):
+        return None
+    d = VOICEOVER_DIR / vid
+    return str(d) if d.is_dir() and list(d.glob("line_*.wav")) else None
+
+
+def _engine_of(payload):
+    e = str((payload or {}).get("voice_engine") or "edge").strip().lower()
+    return e if e in ("edge", "habibi") else "edge"
+
+
 def workdir_for(job_id):
     d = Path(tempfile.gettempdir()) / "yt2short_jobs" / job_id
     d.mkdir(parents=True, exist_ok=True)
@@ -178,15 +228,23 @@ def run_pipeline(job_id, kind, source, duration, phase="full", script_path=None)
     ]
     if os.environ.get("YT2SHORT_SCRIPT_MODE", "llm").lower() == "extractive":
         common += ["--extractive"]
-    vd = os.environ.get("YT2SHORT_VOICE_DIR", "").strip()
+    vd = (job.get("voice_dir") or os.environ.get("YT2SHORT_VOICE_DIR", "")).strip()
     if vd and Path(vd).is_dir() and list(Path(vd).glob("line_*.wav")):
+        # pre-rendered lines: from the Colab notebook, or a folder the owner prepared
         common += ["--voice-dir", vd]
-        job["voice"] = "cloned"
+        job["voice"] = "صوت جاهز (كولاب)"
     else:
-        # Iraqi Arabic neural voice by default: this is the dialect the client asked for.
-        # Override with YT2SHORT_VOICE (any edge-tts name, or 'gtts' for the offline engine).
-        common += ["--voice", os.environ.get("YT2SHORT_VOICE", "ar-IQ-BasselNeural")]
-        job["voice"] = os.environ.get("YT2SHORT_VOICE", "ar-IQ-BasselNeural")
+        engine = (job.get("voice_engine")
+                  or os.environ.get("YT2SHORT_VOICE_ENGINE") or "edge").lower()
+        if engine == "habibi":
+            # the cloned voice; yt2short falls back to edge-tts by itself if it cannot run
+            common += ["--voice-engine", "habibi"]
+            job["voice"] = "صوت بلال (مقلَّد)"
+        else:
+            # Iraqi Arabic neural voice by default: the dialect the client asked for.
+            # Override with YT2SHORT_VOICE (any edge-tts name, or 'gtts').
+            common += ["--voice", os.environ.get("YT2SHORT_VOICE", "ar-IQ-BasselNeural")]
+            job["voice"] = os.environ.get("YT2SHORT_VOICE", "ar-IQ-BasselNeural")
     if kind == "upload":
         cmd = [sys.executable, str(PIPELINE), "--file", source] + common
     else:
@@ -310,6 +368,7 @@ async def api_start(payload: dict):
         JOBS[job_id] = {
             "id": job_id, "kind": "link", "source": url, "url": url,
             "duration": duration, "status": "queued",
+            "voice_engine": _engine_of(payload),
             "step": 0, "percent": 1, "error": None, "path": None, "title": None,
             "created": time.time(), "stage_since": time.time(),
         }
@@ -318,7 +377,8 @@ async def api_start(payload: dict):
 
 
 @app.post("/api/upload")
-async def api_upload(file: UploadFile = File(...), duration: int = Form(60)):
+async def api_upload(file: UploadFile = File(...), duration: int = Form(60),
+                     voice_engine: str = Form("edge")):
     name = (file.filename or "source.mp4").lower()
     if not name.endswith((".mp4", ".mov", ".m4v", ".mkv", ".webm", ".mp3", ".m4a", ".wav", ".aac", ".ogg")):
         return JSONResponse({"error": "ارفع فيديو أو صوت (mp4 أو mov أو mp3 ...)."}, status_code=400)
@@ -345,6 +405,7 @@ async def api_upload(file: UploadFile = File(...), duration: int = Form(60)):
         JOBS[job_id] = {
             "id": job_id, "kind": "upload", "source": str(target), "url": None,
             "duration": duration, "status": "queued", "step": 0, "percent": 1,
+            "voice_engine": (voice_engine or "edge"),
             "error": None, "path": None, "title": None,
             "created": time.time(), "stage_since": time.time(),
         }
@@ -353,7 +414,8 @@ async def api_upload(file: UploadFile = File(...), duration: int = Form(60)):
 
 
 @app.post("/api/script-upload")
-async def api_script_upload(file: UploadFile = File(...), duration: int = Form(60)):
+async def api_script_upload(file: UploadFile = File(...), duration: int = Form(60),
+                            voice_engine: str = Form("edge")):
     """Step one for a local file: transcribe + write the script, and stop for approval."""
     name = (file.filename or "source.mp4").lower()
     if not name.endswith((".mp4", ".mov", ".m4v", ".mkv", ".webm", ".mp3", ".m4a", ".wav", ".aac", ".ogg")):
@@ -381,6 +443,7 @@ async def api_script_upload(file: UploadFile = File(...), duration: int = Form(6
         JOBS[job_id] = {
             "id": job_id, "kind": "upload", "source": str(target), "url": None,
             "duration": duration, "status": "queued", "step": 0, "percent": 1,
+            "voice_engine": (voice_engine or "edge"),
             "error": None, "path": None, "title": None, "phase": "script",
             "created": time.time(), "stage_since": time.time(),
         }
@@ -404,6 +467,7 @@ async def api_script(payload: dict):
         JOBS[job_id] = {
             "id": job_id, "kind": "link", "source": url, "url": url, "duration": duration,
             "status": "queued", "step": 0, "percent": 1, "error": None, "path": None,
+            "voice_engine": _engine_of(payload),
             "title": None, "phase": "script", "created": time.time(), "stage_since": time.time(),
         }
     kick_queue()
@@ -447,6 +511,8 @@ async def api_render(payload: dict):
             "id": new_id, "kind": parent["kind"], "source": parent["source"],
             "url": parent.get("url"), "duration": parent["duration"], "status": "queued",
             "step": 0, "percent": 1, "error": None, "path": None,
+            "voice_engine": parent.get("voice_engine") or "edge",
+            "voice_dir": _voiceover_path(payload.get("voice_dir")),
             "title": parent.get("title"), "phase": "full", "script_path": str(script_path),
             "created": time.time(), "stage_since": time.time(),
         }
@@ -470,8 +536,15 @@ async def api_status(job_id: str):
         "percent": round(percent),
         "error": job["error"],
         "title": job["title"],
+        "voice": job.get("voice"),
         "steps": STEPS,
     }
+    try:
+        vp = workdir_for(job_id) / "voice_progress.json"
+        if vp.is_file():
+            out["voice_progress"] = json.loads(vp.read_text(encoding="utf-8"))
+    except Exception:
+        pass
     if job["status"] == "done" and job.get("phase") == "script":
         out["script"] = job.get("script") or []
         out["script_mode"] = job.get("script_mode") or "llm"
@@ -481,6 +554,80 @@ async def api_status(job_id: str):
     return out
 
 
+@app.get("/api/script-text/{job_id}")
+async def api_script_text(job_id: str):
+    """The approved script as one line per beat - the input the Colab voice notebook
+    expects. Plain text so it can be downloaded and uploaded as-is."""
+    job = JOBS.get(job_id)
+    if not job:
+        return JSONResponse({"error": "الشغل ده مش موجود."}, status_code=404)
+    beats = job.get("script") or []
+    if not beats:
+        return JSONResponse({"error": "مفيش سكربت جاهز للشغل ده."}, status_code=404)
+    text = "\n".join((b.get("say") or "").strip() for b in beats if (b.get("say") or "").strip())
+    return Response(content=text + "\n", media_type="text/plain; charset=utf-8",
+                    headers={"Content-Disposition": 'attachment; filename="script.txt"'})
+
+
+@app.post("/api/voiceover")
+async def api_voiceover(file: UploadFile = File(...)):
+    """A zip of line_00.wav ... from the Colab notebook (or a folder the owner made).
+
+    Nothing is generated here: the app only checks the lines exist, in order, and
+    hands the folder to the pipeline as --voice-dir.
+    """
+    name = (file.filename or "voiceover.zip").lower()
+    if not name.endswith(".zip"):
+        return JSONResponse({"error": "ارفع ملف zip فيه line_00.wav و line_01.wav ..."}, status_code=400)
+    vid = uuid.uuid4().hex[:12]
+    d = VOICEOVER_DIR / vid
+    d.mkdir(parents=True, exist_ok=True)
+    zpath = d / "upload.zip"
+    size = 0
+    with open(zpath, "wb") as fh:
+        while True:
+            chunk = await file.read(1024 * 1024)
+            if not chunk:
+                break
+            size += len(chunk)
+            if size > 300 * 1024 * 1024:
+                fh.close()
+                shutil.rmtree(d, ignore_errors=True)
+                return JSONResponse({"error": "الملف كبير أوي (الحد 300 ميجا)."}, status_code=400)
+            fh.write(chunk)
+    try:
+        import zipfile
+        with zipfile.ZipFile(zpath) as z:
+            for m in z.namelist():
+                base = Path(m).name
+                if not base.lower().endswith(".wav"):
+                    continue
+                if base.startswith(".") or "/.." in m:
+                    continue
+                with z.open(m) as src, open(d / base, "wb") as out:
+                    shutil.copyfileobj(src, out)
+    except Exception as e:
+        shutil.rmtree(d, ignore_errors=True)
+        return JSONResponse({"error": f"مقدرتش أفتح الـzip ({type(e).__name__})."}, status_code=400)
+    finally:
+        zpath.unlink(missing_ok=True)
+    lines = sorted(d.glob("line_*.wav"))
+    if not lines:
+        shutil.rmtree(d, ignore_errors=True)
+        return JSONResponse({"error": "مفيش line_00.wav جوه الـzip. الملف لازم يطلع من نوتبوك كولاب زي ما هو."},
+                            status_code=400)
+    total = 0.0
+    for p in lines:
+        try:
+            total += float(subprocess.run(["ffprobe", "-v", "error", "-show_entries",
+                                           "format=duration", "-of", "csv=p=0", str(p)],
+                                          capture_output=True, text=True).stdout.strip() or 0)
+        except Exception:
+            pass
+    return {"voice_id": vid, "lines": len(lines), "seconds": round(total, 1),
+            "dir": str(d)}
+
+
 @app.get("/api/download/{job_id}")
 async def api_download(job_id: str):
     job = JOBS.get(job_id)
@@ -488,6 +635,44 @@ async def api_download(job_id: str):
         return JSONResponse({"error": "الملف مش جاهز."}, status_code=404)
     name = "short.mp4"
     return FileResponse(job["path"], media_type="video/mp4", filename=name)
+
+
+@app.get("/api/voice")
+async def api_voice():
+    """What the page needs to say the truth about the wait.
+
+    No torch import here: the device is read from what the last run recorded, plus a
+    cheap nvidia-smi probe for the case where no run has happened yet.
+    """
+    out = {"habibi_ok": bool(HABIBI.get("ok")), "reason": HABIBI.get("reason") or "",
+           "ref": HABIBI.get("ref"), "example": bool(HABIBI.get("example")),
+           "rtf": None, "device": None, "device_name": None, "gpu_hint": None}
+    try:
+        gpu = shutil.which("nvidia-smi")
+        if gpu:
+            r = subprocess.run([gpu, "--query-gpu=name", "--format=csv,noheader"],
+                               capture_output=True, text=True, timeout=5)
+            if r.returncode == 0 and r.stdout.strip():
+                out["gpu_hint"] = r.stdout.strip().splitlines()[0]
+    except Exception:
+        pass
+    try:
+        import voice_habibi as vh
+        rtf, data = vh.measured_rtf()
+        if data:
+            out["device"] = data.get("device")
+            out["device_name"] = data.get("device_name")
+        if rtf:
+            out["rtf"] = round(rtf, 1)
+            out["rtf_source"] = "measured"
+    except Exception:
+        pass
+    if out["device"] is None:
+        out["device"] = "cuda" if out["gpu_hint"] else "cpu"
+    if out["rtf"] is None:
+        out["rtf"] = 3.0 if out["device"] == "cuda" else None
+        out["rtf_source"] = "expected"
+    return out
 
 
 @app.get("/healthz")
@@ -632,6 +817,16 @@ PAGE = r"""<!doctype html>
         </div>
       </div>
     </div>
+    <div style="margin-top:16px">
+      <label>الصوت</label>
+      <div class="seg" id="vce">
+        <button type="button" class="on" data-v="edge">صوت عراقي جاهز (سريع)</button>
+        <button type="button" data-v="habibi" __HABIBIATTR__>صوت بلال المقلَّد</button>
+        <button type="button" data-v="voiceover">صوت جاهز (كولاب)</button>
+      </div>
+      <div class="hint" id="vcnote" style="margin-top:8px"></div>
+    </div>
+
     <div id="filebox" style="margin-top:16px">
       <label for="file">ملف الفيديو من جهازك</label>
       <input id="file" type="file" accept="video/*,audio/*">
@@ -655,6 +850,17 @@ PAGE = r"""<!doctype html>
       <div class="pct"><b>راجع السكربت قبل ما نعمل الفيديو</b><span id="wordcount"></span></div>
       <div class="hint" style="text-align:right;margin:0 0 8px">السطر ١: الخطاف (أول ٣ ثوانٍ) • السطر ٢: سياق اللقطة الأصلية • الوسط: التحليل • الأخير: الرأي النقدي. عدّل أي جملة قبل ما نكمّل.</div>
       <textarea id="scriptedit" spellcheck="false"></textarea>
+      <div class="hint" id="voicetime" style="text-align:right;margin:8px 0 0"></div>
+      <div id="vobox" style="display:none;margin-top:12px;padding:14px;border:1px dashed var(--line);border-radius:14px">
+        <b>الصوت من كولاب</b>
+        <div class="hint" style="text-align:right;margin:6px 0 10px">
+          ١) نزّل السكربت  ٢) افتح نوتبوك كولاب، ارفع السكربت وملف صوت المرجع، شغّل  ٣) نزّل
+          <code>voiceover.zip</code> من كولاب وارفعه هنا. الصوت بيتولد على كارت كولاب، والشورت بيتجمّع على الجهاز ده.
+        </div>
+        <a class="dl" id="dlscript" download="script.txt" style="display:inline-block;margin-bottom:10px">نزّل السكربت</a>
+        <input id="vozip" type="file" accept=".zip">
+        <div class="hint" id="vostat" style="margin-top:8px"></div>
+      </div>
       <button class="go" id="approve">اعتمد السكربت واعمل الفيديو</button>
     </div>
 
@@ -671,13 +877,71 @@ PAGE = r"""<!doctype html>
 const STEPS = __STEPS__;
 const UPLOAD_NOTE = __UPLOADNOTE_JS__;
 const LINK_NOTE = __LINKNOTE_JS__;
-let duration = 60, jobId = null, timer = null, approvalMode = false, approvedBeats = null;
+let duration = 60, jobId = null, timer = null, approvalMode = false, approvedBeats = null, voiceEngine = 'edge';
 const $ = id => document.getElementById(id);
 
 document.querySelectorAll('#len button').forEach(b => b.onclick = () => {
   document.querySelectorAll('#len button').forEach(x => x.classList.remove('on'));
   b.classList.add('on'); duration = +b.dataset.v;
+  if (typeof voiceNote === 'function'){ voiceNote(); updateVoiceTime(); }
 });
+
+// The cloned voice runs on the CPU, so the wait is minutes, not seconds. The page
+// says the number before the button is pressed, and the bar reports real progress.
+const VOICE_RTF = 1.05 * 32, CPS = 13, HABIBI_OK = __HABIBI_OK__;
+const HABIBI_REF = __HABIBI_REF__, HABIBI_EXAMPLE = __HABIBI_EXAMPLE__;
+let VOICE_RTF_NOW = VOICE_RTF, RTF_MEASURED = false, VOICE_INFO = null, voiceId = null;
+fetch('/api/voice').then(r => r.json()).then(v => {
+  VOICE_INFO = v;
+  if (v.rtf && v.habibi_ok){ VOICE_RTF_NOW = v.rtf; RTF_MEASURED = v.rtf_source === 'measured'; }
+  voiceNote(); updateVoiceTime();
+}).catch(() => {});
+function waitText(chars){
+  const m = (chars / CPS) * VOICE_RTF_NOW / 60;
+  return m < 1 ? 'أقل من دقيقة' : ('حوالي ' + Math.round(m) + ' دقيقة');
+}
+function scriptChars(){
+  const t = $('scriptedit').value.trim();
+  if ($('scriptbox').classList.contains('show') && t) return t.length;
+  return Math.round(duration * CPS);
+}
+function voiceNote(){
+  const n = $('vcnote');
+  const box = $('vobox');
+  if (box) box.style.display = (voiceEngine === 'voiceover') ? '' : 'none';
+  if (voiceEngine === 'edge'){
+    n.textContent = 'الصوت العراقي الجاهز من edge-tts: بيتولد في ثواني، ومحتاج نت.';
+    return;
+  }
+  if (voiceEngine === 'voiceover'){
+    n.textContent = 'الصوت بيتولد على كارت كولاب المجاني: مش بياخد وقت على الجهاز ده خالص. تحتاج تنزّل السكربت بعد ما يظهر، وترفع ملف الصوت بعد كده.';
+    return;
+  }
+  if (!HABIBI_OK){
+    n.textContent = 'صوت بلال مش جاهز على الجهاز ده (' + __HABIBI_REASON__ + '). شغّل setup-voice.bat مرة واحدة، أو كمّل بالصوت الجاهز.';
+    return;
+  }
+  n.textContent = (HABIBI_EXAMPLE
+      ? 'المرجع الحالي: ' + HABIBI_REF + ' — صوت عراقي عام جوه الريبو، مش تسجيل بلال. حط تسجيله في voice/ref.wav ونصه في voice/ref.txt. '
+      : 'المرجع الحالي: ' + HABIBI_REF + '. ') +
+    'الصوت بيتولد على المعالج من غير إنترنت: شورت ' + duration + ' ثانية بياخد ' + waitText(Math.round(duration * CPS)) + '. الكاش بيخلي إعادة نفس الجملة مجانية.';
+}
+function updateVoiceTime(){
+  const el = $('voicetime'); if(!el) return;
+  if (voiceEngine !== 'habibi' || !HABIBI_OK){ el.textContent = ''; return; }
+  const dev = VOICE_INFO && VOICE_INFO.device === 'cuda'
+    ? ('كارت الشاشة: ' + (VOICE_INFO.device_name || VOICE_INFO.gpu_hint || 'CUDA'))
+    : 'المعالج (مفيش كارت NVIDIA متاح)';
+  el.textContent = 'الصوت المقلَّد بيتولد في ' + waitText(scriptChars()) + ' تقريباً — ' + dev +
+    (RTF_MEASURED ? ' (سرعة مقيسة من آخر شغل)' : ' (تقدير، هيتظبط بعد أول شورت)') +
+    '. سيب الصفحة مفتوحة لحد ما يخلص.';
+}
+document.querySelectorAll('#vce button').forEach(b => b.onclick = () => {
+  document.querySelectorAll('#vce button').forEach(x => x.classList.remove('on'));
+  b.classList.add('on'); voiceEngine = b.dataset.v; voiceNote(); updateVoiceTime();
+});
+$('scriptedit').addEventListener('input', updateVoiceTime);
+voiceNote();
 
 let source = '__DEFAULT_SOURCE__';
 document.querySelectorAll('#src button').forEach(b => b.onclick = () => {
@@ -731,6 +995,14 @@ async function poll(){
   } else {
     wn.style.display = 'none';
   }
+  if (s.voice_progress && s.status === 'running'){
+    const vp = s.voice_progress;
+    $('stage').textContent = 'تسجيل الصوت: ' + vp.done + ' من ' + vp.total + ' مقطع';
+    wn.style.display = '';
+    wn.textContent = 'الصوت بيتولد على المعالج' +
+      (vp.eta_seconds ? ' — فاضل حوالي ' + Math.max(1, Math.round(vp.eta_seconds / 60)) + ' دقيقة' : '') +
+      '. سيب الصفحة مفتوحة.';
+  }
   renderSteps(s.step, s.status);
   if(s.status === 'error'){ fail(s.error); return; }
   if(s.status === 'done' && s.script && s.script.length){
@@ -742,6 +1014,8 @@ async function poll(){
       (s.script_mode === 'extractive_fallback' ? ' (مقتبس من الفيديو — الخدمة المجانية مشغولة)' : '');
     $('go').disabled = false; $('go').textContent = 'اصنع الشورت';
     approvedBeats = s.script;
+    $('dlscript').href = '/api/script-text/' + jobId;
+    updateVoiceTime();
     return;
   }
   if(s.status === 'done' && s.download){
@@ -767,6 +1041,7 @@ $('go').onclick = async () => {
     const fd = new FormData();
     fd.append('file', f);
     fd.append('duration', String(duration));
+    fd.append('voice_engine', voiceEngine);
     r = await fetch('/api/script-upload', {method:'POST', body: fd});
   } else {
     const url = $('url').value.trim();
@@ -776,7 +1051,7 @@ $('go').onclick = async () => {
     renderSteps(0, 'running');
     r = await fetch('/api/script', {
       method:'POST', headers:{'Content-Type':'application/json'},
-      body: JSON.stringify({url, duration})
+      body: JSON.stringify({url, duration, voice_engine: voiceEngine})
     });
   }
   d = await r.json();
@@ -797,12 +1072,17 @@ $('approve').onclick = async () => {
     visual: (approvedBeats && approvedBeats[i] && approvedBeats[i].visual) ||
             'a person talking to camera, vertical composition, photorealistic'
   }));
+  if (voiceEngine === 'voiceover' && !voiceId){
+    fail('ارفع ملف الصوت من كولاب الأول (voiceover.zip)، أو غيّر الصوت.');
+    return;
+  }
   $('scriptbox').classList.remove('show');
   $('panel').classList.add('show');
   $('approve').disabled = true;
+  const voiceDir = voiceEngine === 'voiceover' ? voiceId : null;
   const r = await fetch('/api/render', {
     method:'POST', headers:{'Content-Type':'application/json'},
-    body: JSON.stringify({job_id: jobId, beats})
+    body: JSON.stringify({job_id: jobId, beats, voice_engine: voiceEngine, voice_dir: voiceDir})
   });
   const d = await r.json();
   $('approve').disabled = false;
@@ -810,6 +1090,20 @@ $('approve').onclick = async () => {
   jobId = d.job_id;
   timer = setInterval(poll, 1500);
   poll();
+};
+
+$('vozip').onchange = async () => {
+  const f = $('vozip').files[0];
+  const st = $('vostat');
+  if (!f){ return; }
+  st.textContent = 'بنرفع...';
+  const fd = new FormData();
+  fd.append('file', f);
+  const r = await fetch('/api/voiceover', {method: 'POST', body: fd});
+  const d = await r.json();
+  if (!r.ok){ st.textContent = d.error || 'الرفع فشل.'; voiceId = null; return; }
+  voiceId = d.voice_id;
+  st.textContent = 'تمام: ' + d.lines + ' سطر صوت، ' + Math.round(d.seconds) + ' ثانية.';
 };
 
 $('retry').onclick = () => { $('err').classList.remove('show'); $('go').click(); };
@@ -849,6 +1143,14 @@ PAGE = PAGE.replace("__UPLOADNOTE__", UPLOAD_NOTE)
 PAGE = PAGE.replace("__UPLOADNOTE_JS__", json.dumps(UPLOAD_NOTE, ensure_ascii=False))
 PAGE = PAGE.replace("__LINKNOTE_JS__", json.dumps(LINK_NOTE, ensure_ascii=False))
 PAGE = PAGE.replace("__DEFAULT_SOURCE__", DEFAULT_SOURCE)
+PAGE = PAGE.replace("__HABIBI_OK__", "true" if HABIBI.get("ok") else "false")
+PAGE = PAGE.replace("__HABIBI_REASON__",
+                    json.dumps((HABIBI.get("reason") or "المرجع أو الباكدجات ناقصة")[:200],
+                               ensure_ascii=False))
+PAGE = PAGE.replace("__HABIBI_REF__", json.dumps(HABIBI.get("ref") or "", ensure_ascii=False))
+PAGE = PAGE.replace("__HABIBI_EXAMPLE__", "true" if HABIBI.get("example") else "false")
+PAGE = PAGE.replace("__HABIBIATTR__", "" if HABIBI.get("ok")
+                    else 'disabled title="الصوت المقلَّد مش مسطّب على الجهاز ده"')
 PAGE = PAGE.replace("__LINKATTR__", 'disabled title="مش متاح على النسخة دي"' if LINK_DISABLED else "")
 PAGE = PAGE.replace("__LINKBAR__",
                     '<div class="testbar">لينك يوتيوب مش متاح على النسخة دي دلوقتي، لأن يوتيوب '

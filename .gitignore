@@ -15,3 +15,12 @@ __pycache__/
 work_*/
 output_demo.mp4
 out/
+
+# The cloned voice: model weights, per-line cache, and the local reference clip
+models/
+voice_cache/
+voice/ref.wav
+voice/ref.txt
+
+# Pre-rendered voiceovers uploaded through the app
+voiceovers/
