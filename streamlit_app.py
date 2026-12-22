@@ -46,12 +46,20 @@ HOSTED = flag("YT2SHORT_HOSTED") or not flag("YT2SHORT_LOCAL")
 # "HTTP Error 429: Too Many Requests" on the subtitle fetch, the proxy answered 403 and the
 # watch-page fallback returned non-JSON. So on a server the link path is off and the page says
 # why in Arabic, unless a later secret turns it back on once that is solved.
-LINK_DISABLED = flag("YT2SHORT_LINK_DISABLED")
+# Measured on the host, 22 Dec: yt-dlp is refused (bot check), the one public Invidious
+# instance that still answers refuses the hosting IP with 403 on every one of three tries, and
+# youtube.com rate-limits the watch page with 429. Twenty other resolvers were either dead, key
+# gated or turnstile gated. So on a server the link stays off and the page says so in Arabic,
+# with a downloader a phone can use. YT2SHORT_LINK_ENABLED turns it back on the day one of those
+# routes answers from a hosting address.
+LINK_DISABLED = flag("YT2SHORT_LINK_DISABLED") or (HOSTED and not flag("YT2SHORT_LINK_ENABLED"))
 VOICE = os.environ.get("YT2SHORT_VOICE", "ar-IQ-BasselNeural")
 
-NOTICE_LINK_OFF = ("لينك يوتيوب مش متاح على النسخة دي دلوقتي، لأن يوتيوب بيرفض التحميل من "
-                   "سيرفرات الاستضافة. نزّل الفيديو على تليفونك وارفعه من هنا — "
-                   "كل الخطوات التانية شغالة زي ما هي.")
+NOTICE_LINK_OFF = ("لينك يوتيوب مش بيشتغل من النسخة دي: يوتيوب بيرفض التنزيل من سيرفرات "
+                   "الاستضافة. نزّل الفيديو على تليفونك الأول، وبعدها ارفعه من هنا — "
+                   "كل الخطوات التانية شغالة زي ما هي. "
+                   '<a href="https://cobalt.tools/" target="_blank" rel="noopener">'
+                   "افتح صفحة تنزيل الفيديو ←</a>")
 NOTE_UPLOAD_HOSTED = ("الفيديو بيترفع على السيرفر ده وبيتعالج عليه، والملفات بتتمسح بعد ما "
                       "الشورت يخلص. لو اخترت التعليق العراقي، تفريغ الكلام بيتبعت لخدمة "
                       "كتابة مجانية على النت.")
