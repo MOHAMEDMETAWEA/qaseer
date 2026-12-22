@@ -190,5 +190,7 @@ if st.button("اصنع الشورت", type="primary"):
             else:
                 box.update(label="خلصنا. الشورت جاهز تحت.", state="complete")
                 st.video(str(out))
-                st.download_button("نزّل الشورت", data=out.read_bytes(),
-                                   file_name="short.mp4", mime_type="video/mp4")
+                # no mime argument on purpose: the kwarg was renamed across Streamlit
+                # versions (mime / mime_type) and a wrong one raises TypeError after a
+                # successful render, which is the worst possible moment to lose the run
+                st.download_button("نزّل الشورت", out.read_bytes(), file_name="short.mp4")
