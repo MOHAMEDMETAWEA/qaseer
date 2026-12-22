@@ -170,15 +170,19 @@ duration = st.radio("طول الشورت (ثانية)", [30, 60, 90], index=1, h
 # anything or the connection blips - after four minutes of waiting. Keep it in session state.
 if "short_path" not in st.session_state:
     st.session_state.short_path = None
+if "short_label" not in st.session_state:
+    st.session_state.short_label = ""
 
 if st.button("اصنع الشورت", type="primary"):
     source_args = None
+    label = ""
     if kind == "لينك يوتيوب" and not LINK_DISABLED:
         if not url.strip():
             st.error("حط لينك الفيديو الأول.")
         else:
             source_args = [url.strip() if url.strip().startswith("http")
                            else "https://" + url.strip()]
+            label = "لينك يوتيوب"
     else:
         if uploaded is None:
             st.error("اختار ملف الفيديو الأول.")
@@ -186,6 +190,7 @@ if st.button("اصنع الشورت", type="primary"):
             tmp = Path(tempfile.gettempdir()) / f"upload_{uuid.uuid4().hex[:8]}{Path(uploaded.name).suffix}"
             tmp.write_bytes(uploaded.getbuffer())
             source_args = ["--file", str(tmp)]
+            label = uploaded.name
     if source_args:
         out = None
         st.session_state.short_path = None   # a new job replaces the old short, not stacks on it
@@ -198,6 +203,7 @@ if st.button("اصنع الشورت", type="primary"):
             else:
                 box.update(label="خلصنا. الشورت جاهز تحت.", state="complete")
                 st.session_state.short_path = str(out)
+                st.session_state.short_label = f"{label} · {duration} ثانية"
 
 # rendered from session state, outside the button block and outside the status box:
 #  - outside the status box because a completed status box collapses and hides its children
@@ -205,6 +211,9 @@ if st.button("اصنع الشورت", type="primary"):
 #  - outside the button block because the next rerun would otherwise wipe the finished video
 short_path = st.session_state.get("short_path")
 if short_path and Path(short_path).exists():
+    # which source and which length this short was made from: a client who made two needs to
+    # know which one he is looking at
+    st.caption(st.session_state.get("short_label", ""))
     st.video(short_path)
     # no mime argument on purpose: the kwarg was renamed across Streamlit versions
     # (mime / mime_type) and a wrong one raises TypeError after a successful render,
