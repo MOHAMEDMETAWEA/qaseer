@@ -1,0 +1,16 @@
+===== اختبار ويندوز ===== 
+الوقت: Tue 12/22/2026 11:48:39.70 
+
+Microsoft Windows [Version 10.0.26300.9974]
+ 
+[1/4] start.bat 
+[1/4] الأداة قامت. 
+[2/4] sample 
+== upload
+Invoke-RestMethod : A parameter cannot be found that matches parameter name 'Form'.
+At D:\03_Projects\qaseer\windows-test.ps1:4 char:77
++ ... thod -Uri "http://127.0.0.1:8000/api/upload" -Method Post -Form $form
++                                                               ~~~~~
+    + CategoryInfo          : InvalidArgument: (:) [Invoke-RestMethod], ParentContainsErrorRecordException
+    + FullyQualifiedErrorId : NamedParameterNotFound,Microsoft.PowerShell.Commands.InvokeRestMethodCommand
+ 
