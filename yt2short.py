@@ -46,6 +46,9 @@ import urllib.request
 from pathlib import Path
 
 FONT = "Noto Sans Arabic"     # bundled TTF, declared family name
+# what actually produced the narration this run: the QA report must say the truth,
+# including when the cloned backend fell back to edge-tts
+VOICE_KIND = "synthesized (edge-tts)"
 W, H, FPS = 1080, 1920, 30
 GAP = 0.28          # silence between beats, seconds
 LEAD = 0.35         # silence before the first beat
@@ -1660,6 +1663,8 @@ def tts_gtts(text, out_mp3):
 
 def synthesize(beats, workdir, voice):
     """One audio file per beat. Returns [(path, duration, word_bounds)]."""
+    global VOICE_KIND
+    VOICE_KIND = "synthesized (edge-tts)" if voice != "gtts" else "synthesized (gtts)"
     out = []
     edge_ok = voice != "gtts"
     for i, b in enumerate(beats):
@@ -1685,6 +1690,51 @@ def synthesize(beats, workdir, voice):
                 f"Nothing was rendered.")
         out.append((path, ffprobe_duration(path), bounds))
     return out
+
+
+def synthesize_habibi(beats, workdir, edge_voice):
+    """The cloned voice. Falls back to edge-tts - loudly - if it cannot run.
+
+    The fallback is deliberate and visible: a finished short in the generic neural
+    voice is useful, a dead job is not. The log says which voice actually shipped.
+    """
+    global VOICE_KIND
+    try:
+        import voice_habibi as vh
+    except Exception as e:
+        log(f"voice: the habibi backend is missing ({type(e).__name__}: {e})")
+        log(f"voice: FALLING BACK to edge-tts {edge_voice} - generic voice, NOT the clone")
+        out = synthesize(beats, workdir, edge_voice)
+        VOICE_KIND = "synthesized (edge-tts, cloned backend fell back)"
+        return out
+
+    ok, why = vh.available()
+    if not ok:
+        log(f"voice: habibi backend cannot run here ({why})")
+        log(f"voice: FALLING BACK to edge-tts {edge_voice} - generic voice, NOT the clone")
+        out = synthesize(beats, workdir, edge_voice)
+        VOICE_KIND = "synthesized (edge-tts, cloned backend fell back)"
+        return out
+    cfg = vh.config()
+    if cfg["problems"]:
+        log("voice: habibi backend is not configured: " + "; ".join(cfg["problems"]))
+        log(f"voice: FALLING BACK to edge-tts {edge_voice} - generic voice, NOT the clone")
+        out = synthesize(beats, workdir, edge_voice)
+        VOICE_KIND = "synthesized (edge-tts, cloned backend fell back)"
+        return out
+
+    log(f"synthesising the voice (habibi-irq cloned, reference {Path(cfg['ref']).name}, "
+        f"nfe={cfg['nfe']})")
+    try:
+        paths = vh.synthesize_beats([b["say"] for b in beats], workdir, log=log, cfg=cfg)
+    except Exception as e:
+        log(f"voice: habibi synthesis failed: {type(e).__name__}: {str(e)[:300]}")
+        log(f"voice: FALLING BACK to edge-tts {edge_voice} - the short will NOT have "
+            f"the cloned voice")
+        return synthesize(beats, workdir, edge_voice)
+    vh.release()          # the model is ~1.5 GB and the caption step needs the RAM
+    VOICE_KIND = "cloned (habibi-irq)"
+    return [(p, ffprobe_duration(p), []) for p in paths]
 
 
 # ------------------------------------------------------------------ scenes
@@ -3213,9 +3263,24 @@ def assemble(segments, narration, ass_path, out_path):
 def concat_voice(voices, workdir, lead=LEAD, gap=GAP):
     """Narration track: lead silence, then each beat with a gap, plus timings."""
     parts = []
-    silence = workdir / "silence.mp3"
-    run(["ffmpeg", "-y", "-v", "error", "-f", "lavfi", "-i",
-         f"anullsrc=r=44100:cl=mono", "-t", f"{gap:.2f}", "-c:a", "libmp3lame", str(silence)])
+    # the gap filler has to match the voice parts or the concat demuxer refuses the
+    # list: cloned lines are wav (24 kHz mono), edge-tts lines are mp3 (44.1 kHz)
+    if Path(voices[0][0]).suffix.lower() == ".wav":
+        import wave as _wave
+        try:
+            with _wave.open(str(voices[0][0])) as _w:
+                _sr, _ch, _sw = _w.getframerate(), _w.getnchannels(), _w.getsampwidth()
+        except Exception:
+            _sr, _ch, _sw = 24000, 1, 2
+        silence = workdir / "silence.wav"
+        run(["ffmpeg", "-y", "-v", "error", "-f", "lavfi", "-i",
+             f"anullsrc=r={_sr}:cl={'mono' if _ch == 1 else 'stereo'}", "-t", f"{gap:.2f}",
+             "-c:a", "pcm_s16le" if _sw == 2 else "pcm_s24le", str(silence)])
+    else:
+        silence = workdir / "silence.mp3"
+        run(["ffmpeg", "-y", "-v", "error", "-f", "lavfi", "-i",
+             f"anullsrc=r=44100:cl=mono", "-t", f"{gap:.2f}", "-c:a", "libmp3lame",
+             str(silence)])
     lst = workdir / "voice_parts.txt"
     total = lead
     lines = []
@@ -3329,6 +3394,10 @@ def main():
     ap.add_argument("--voice", default="ar-IQ-BasselNeural",
                     help="edge-tts voice (default: Iraqi Arabic, ar-IQ-BasselNeural), "
                          "or 'gtts' for the fallback engine")
+    ap.add_argument("--voice-engine", choices=["edge", "habibi"], default=None,
+                    help="voice backend: edge = edge-tts neural voices (default), "
+                         "habibi = the cloned Habibi-TTS Specialized/IRQ checkpoint "
+                         "(needs requirements-voice.txt and a reference clip in voice/)")
     ap.add_argument("--file", help="use a local video/audio file instead of a YouTube link")
     ap.add_argument("--script-file", help="render from this script.json instead of writing one")
     ap.add_argument("--transcribe-only", help="internal: transcribe this file and exit")
@@ -4113,7 +4182,11 @@ def main():
     if getattr(args, "voice_dir", None):
         # the client's own cloned lines, generated once on the GPU box: one wav per beat,
         # in order. The captions are realigned against THESE files, not the TTS track.
-        src = sorted(Path(args.voice_dir).glob("line_*.wav"))
+        # natural order: line_10 must not sort before line_2
+        def _line_no(p):
+            m = re.search(r"(\d+)", p.stem)
+            return int(m.group(1)) if m else 0
+        src = sorted(Path(args.voice_dir).glob("line_*.wav"), key=_line_no)
         if len(src) < len(beats):
             raise RuntimeError(f"{len(src)} cloned lines for {len(beats)} beats: the voice "
                                f"and the script do not match")
@@ -4128,8 +4201,13 @@ def main():
         log(f"voice: {len(voices)} cloned lines from {args.voice_dir} "
             f"({sum(v[1] for v in voices):.1f}s)")
     else:
-        log(f"synthesising the voice ({args.voice})")
-        voices = synthesize(beats, workdir, args.voice)
+        engine = (getattr(args, "voice_engine", None)
+                  or os.environ.get("YT2SHORT_VOICE_ENGINE") or "edge").lower()
+        if engine == "habibi":
+            voices = synthesize_habibi(beats, workdir, args.voice)
+        else:
+            log(f"synthesising the voice ({args.voice})")
+            voices = synthesize(beats, workdir, args.voice)
     narration, total = concat_voice(voices, workdir)
     log(f"narration: {total:.1f}s")
     hook_sec = voices[0][1]
@@ -4415,7 +4493,8 @@ def main():
                        "text": b["say"]} for i, b in enumerate(beats)],
             "words_total": sum(len(b["say"].split()) for b in beats),
             "voice": args.voice,
-            "voice_kind": ("cloned" if getattr(args, "voice_dir", None) else "synthesized (edge-tts)"),
+            "voice_kind": ("cloned (voice-dir)" if getattr(args, "voice_dir", None)
+                           else VOICE_KIND),
             "footage": ("source card, cropped, held after the clip" if CARD_MODE
                         else "source footage" if args.source_clips else "generated scenes"),
             "hook_sec": round(hook_sec, 1),
