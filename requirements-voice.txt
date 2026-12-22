@@ -1,0 +1,13 @@
+# الصوت المقلَّد (Habibi-TTS Specialized/IRQ) - تسطيب منفصل لأنه كبير (~2 جيجا).
+# مش لازم للأداة تشتغل: من غيره الأداة بتستخدم edge-tts.
+#   runtime\python.exe -m pip install -r requirements-voice.txt
+#
+# torch نسخة CPU: على ويندوز الـ wheel اللي على PyPI أصلاً CPU، مفيش CUDA.
+torch==2.8.0
+torchaudio==2.8.0
+# مثبّتة: من غيره pip بيلف على كل إصدارات x_transformers قبل ما يستقر
+x_transformers==1.31.14
+habibi-tts==0.1.4
+# نفس النسخة اللي اتجرّبت: numpy 2 بيكسر أجزاء من f5-tts
+numpy==1.26.4
+soundfile>=0.12

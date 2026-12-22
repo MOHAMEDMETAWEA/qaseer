@@ -114,6 +114,20 @@ if not exist "%RT%\Lib\site-packages\faster_whisper" (
 echo [3/4] requirements OK >> "%LOG%"
 echo  المتطلبات: تمام
 
+REM ---------- 3b. الصوت المقلَّد (بس لو مختار) ----------
+if /i "%YT2SHORT_VOICE_ENGINE%"=="habibi" (
+  "%PY%" -c "import habibi_tts" >nul 2>nul
+  if errorlevel 1 (
+    echo  [3b] بننزّل باكدجات صوت بلال، حوالي 2 جيجا، مرة واحدة.
+    echo [3b] installing requirements-voice.txt >> "%LOG%"
+    "%PY%" -m pip install --no-warn-script-location --disable-pip-version-check -r requirements-voice.txt >> "%LOG%" 2>&1
+    if errorlevel 1 (
+      echo  [تنبيه] تسطيب صوت بلال فشل. الأداة هتشتغل بالصوت العراقي الجاهز.
+      echo [ERROR] voice requirements failed >> "%LOG%"
+    )
+  )
+)
+
 REM ---------- 4. تشغيل ----------
 echo.
 echo  [4/4] بنشغل الأداة... المتصفح هيفتح لوحده.

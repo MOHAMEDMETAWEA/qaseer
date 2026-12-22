@@ -9,6 +9,18 @@ REM set GROQ_API_KEY=ضع_المفتاح_هنا
 REM set GROQ_MODEL=llama-3.3-70b-versatile
 REM الصوت الافتراضي عراقي. غيّره لو عايز لهجة تانية.
 set YT2SHORT_VOICE=ar-IQ-BasselNeural
+REM --- محرّك الصوت: edge = الجاهز (سريع)، habibi = صوت بلال المقلَّد (على المعالج) ---
+REM شغّل setup-voice.bat مرة واحدة قبل ما تختار habibi
+set YT2SHORT_VOICE_ENGINE=edge
+REM مرجع صوت بلال ونصه الحرفي (لازم النص يطابق التسجيل بالحرف)
+REM set YT2SHORT_HABIBI_REF=voice\ref.wav
+REM set YT2SHORT_HABIBI_REF_TEXT=voice\ref.txt
+REM خطوات التنقية: 32 أحسن وأبطأ (الافتراضي)، 16 أسرع للنص وأخشن
+set YT2SHORT_HABIBI_NFE=32
+REM الجهاز: auto = كارت NVIDIA لو موجود وإلا المعالج. تقدر تجبره: cpu أو cuda
+set YT2SHORT_VOICE_DEVICE=auto
+REM تقدير السرعة على الكارت (مش قياس): 3 = 3 أضعاف الزمن الحقيقي
+REM set YT2SHORT_HABIBI_GPU_RTF=3
 REM --- التفريغ الصوتي (الترانسكريبت) ---
 REM medium = عربي مقروء (الافتراضي، أبطأ)، small = أسرع بس عربي أضعف بكتير
 set YT2SHORT_WHISPER_MODEL=medium
