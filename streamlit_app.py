@@ -165,6 +165,12 @@ else:
 st.caption(NOTE_UPLOAD_HOSTED if HOSTED else NOTE_UPLOAD_LOCAL)
 duration = st.radio("طول الشورت (ثانية)", [30, 60, 90], index=1, horizontal=True)
 
+# the finished short has to outlive a rerun. Streamlit reruns the whole script on almost any
+# interaction, so a result held only in a local variable disappears the moment the client taps
+# anything or the connection blips - after four minutes of waiting. Keep it in session state.
+if "short_path" not in st.session_state:
+    st.session_state.short_path = None
+
 if st.button("اصنع الشورت", type="primary"):
     source_args = None
     if kind == "لينك يوتيوب" and not LINK_DISABLED:
@@ -182,6 +188,7 @@ if st.button("اصنع الشورت", type="primary"):
             source_args = ["--file", str(tmp)]
     if source_args:
         out = None
+        st.session_state.short_path = None   # a new job replaces the old short, not stacks on it
         with st.status("بنجهّز الشغل…", expanded=True) as box:
             try:
                 out = run_job(source_args, duration, box)
@@ -190,13 +197,16 @@ if st.button("اصنع الشورت", type="primary"):
                 st.error(str(e))
             else:
                 box.update(label="خلصنا. الشورت جاهز تحت.", state="complete")
-        # the video and the download button must live OUTSIDE the status box: a completed
-        # status box collapses, and anything rendered inside it is invisible to the client
-        # even though the file exists. First hosted run proved it - the short was made and
-        # the page showed nothing but a tick.
-        if out is not None and Path(out).exists():
-            st.video(str(out))
-            # no mime argument on purpose: the kwarg was renamed across Streamlit
-            # versions (mime / mime_type) and a wrong one raises TypeError after a
-            # successful render, which is the worst possible moment to lose the run
-            st.download_button("نزّل الشورت", out.read_bytes(), file_name="short.mp4")
+                st.session_state.short_path = str(out)
+
+# rendered from session state, outside the button block and outside the status box:
+#  - outside the status box because a completed status box collapses and hides its children
+#    (first hosted run made the short and showed only a tick)
+#  - outside the button block because the next rerun would otherwise wipe the finished video
+short_path = st.session_state.get("short_path")
+if short_path and Path(short_path).exists():
+    st.video(short_path)
+    # no mime argument on purpose: the kwarg was renamed across Streamlit versions
+    # (mime / mime_type) and a wrong one raises TypeError after a successful render,
+    # which is the worst possible moment to lose the run
+    st.download_button("نزّل الشورت", Path(short_path).read_bytes(), file_name="short.mp4")
