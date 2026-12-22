@@ -103,6 +103,24 @@ def friendly(lines):
     return "حصلت مشكلة وأنا بصنع الشورت. جرّب تاني، ولو اتكررت جرّب فيديو تاني."
 
 
+def poster_for(video_path):
+    """A still from the short, for the page.
+
+    The pipeline's first frame is black (measured: mean luminance 0.0 at 0s, the face by 1.5s),
+    so a player sitting at 0:00 is an empty rectangle and a client reads that as a broken video.
+    Streamlit's st.video has no poster argument, so the still is shown above the player.
+    """
+    thumb = Path(video_path).with_name("poster.jpg")
+    if not thumb.exists():
+        try:
+            subprocess.run(["ffmpeg", "-y", "-v", "error", "-ss", "1.5", "-i", str(video_path),
+                            "-frames:v", "1", "-vf", "scale=540:-2", "-q:v", "4", str(thumb)],
+                           check=False, timeout=90)
+        except Exception:
+            return None
+    return thumb if thumb.exists() else None
+
+
 def run_job(source_args, duration, box):
     job_id = uuid.uuid4().hex[:10]
     wd = Path(tempfile.gettempdir()) / "qaseer_streamlit" / job_id
@@ -228,6 +246,9 @@ if short_path and Path(short_path).exists():
     # which source and which length this short was made from: a client who made two needs to
     # know which one he is looking at
     st.caption(st.session_state.get("short_label", ""))
+    poster = poster_for(short_path)
+    if poster:
+        st.image(str(poster), width="stretch")
     st.video(short_path)
     # no mime argument on purpose: the kwarg was renamed across Streamlit versions
     # (mime / mime_type) and a wrong one raises TypeError after a successful render,
