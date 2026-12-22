@@ -46,7 +46,7 @@ HOSTED = flag("YT2SHORT_HOSTED") or not flag("YT2SHORT_LOCAL")
 # "HTTP Error 429: Too Many Requests" on the subtitle fetch, the proxy answered 403 and the
 # watch-page fallback returned non-JSON. So on a server the link path is off and the page says
 # why in Arabic, unless a later secret turns it back on once that is solved.
-LINK_DISABLED = flag("YT2SHORT_LINK_DISABLED") or (HOSTED and not flag("YT2SHORT_LINK_ENABLED"))
+LINK_DISABLED = flag("YT2SHORT_LINK_DISABLED")
 VOICE = os.environ.get("YT2SHORT_VOICE", "ar-IQ-BasselNeural")
 
 NOTICE_LINK_OFF = ("لينك يوتيوب مش متاح على النسخة دي دلوقتي، لأن يوتيوب بيرفض التحميل من "
@@ -73,6 +73,11 @@ STEPS = {
 }
 
 FRIENDLY = [
+    # a link that could not be pulled is its own failure, not a busy writing service: say what
+    # happened and give the step that does work from a phone
+    ("no proxy instance answered|refused the download|no proxy instance",
+     "يوتيوب رفض تنزيل الفيديو ده من السيرفر. نزّل الفيديو على تليفونك وارفعه من هنا — "
+     "ده بيمشي في دقيقة، وكل الخطوات التانية زي ما هي."),
     ("could not hear enough speech|no subtitle|no captions",
      "الفيديو ده مفيهوش كلام مفهوم أقدر أشتغل عليه."),
     ("sign in to confirm|confirm you", "يوتيوب طلب تحقق بشري للفيديو ده. جرّب فيديو تاني."),
