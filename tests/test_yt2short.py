@@ -201,6 +201,47 @@ def test_the_fact_check_is_handed_the_transcript():
     assert "fact_check(beats, check_source" in source
 
 
+# ---------------------------------------------------------- 13. edge-tts bounds --
+def test_tts_edge_asks_for_word_boundaries(monkeypatch, tmp_path):
+    """edge-tts defaults to boundary="SentenceBoundary" (since 7.2.0), so the service
+    sends no WordBoundary metadata, tts_edge collects no bounds, and the captions fall
+    back to proportional timing - the caption drift the word timings exist to avoid.
+
+    The stub behaves like the real client: it only emits WordBoundary metadata when it
+    was asked for word boundaries, so the old call returns an empty list.
+    """
+    import types
+
+    seen = {}
+
+    class FakeCommunicate:
+        def __init__(self, text, voice="", *, rate="+0%", boundary="SentenceBoundary",
+                     **kwargs):
+            self.text = text
+            self.boundary = boundary
+            seen["boundary"] = boundary
+
+        async def stream(self):
+            for i, word in enumerate(self.text.split()):
+                yield {"type": "audio", "data": b"\xff\xfb\x90\x00" * 64}
+                yield {"type": ("WordBoundary" if self.boundary == "WordBoundary"
+                                else "SentenceBoundary"),
+                       "offset": i * 5_000_000, "duration": 4_000_000, "text": word}
+
+    fake = types.ModuleType("edge_tts")
+    fake.Communicate = FakeCommunicate
+    monkeypatch.setitem(sys.modules, "edge_tts", fake)
+
+    line = "خمسة ملايين دولار ضايعة في مشروع"
+    out = tmp_path / "line.mp3"
+    bounds = yt2short.tts_edge(line, out, "ar-IQ-BasselNeural")
+    assert seen["boundary"] == "WordBoundary"
+    assert bounds, "no word bounds: the captions would drift on proportional timing"
+    assert len(bounds) == len(line.split())
+    assert all({"t", "d", "w"} <= set(b) for b in bounds)
+    assert out.stat().st_size > 0
+
+
 # ------------------------------------------------------- 10. temp cache names --
 def test_path_stamp_is_the_same_in_another_process():
     """hash() is salted per process, so the cache names changed on every run and the
