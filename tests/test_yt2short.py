@@ -201,6 +201,53 @@ def test_the_fact_check_is_handed_the_transcript():
     assert "fact_check(beats, check_source" in source
 
 
+# ---------------------------------------------------------- 15. caption tail --
+def test_the_last_caption_never_outlives_the_render():
+    """The trailing hold added a flat 8 seconds to the last caption event, with no clamp:
+    on a 27s render the last line ended at 34.17s, 7.2s past the end of the video."""
+    beats = [{"say": "خمسة ملايين دولار", "role": "hook", "visual": "v"}]
+    bounds = [{"t": 0.0, "d": 0.4, "w": "خمسة"},
+              {"t": 0.4, "d": 0.4, "w": "ملايين"},
+              {"t": 0.8, "d": 0.4, "w": "دولار"}]
+    voices = [(None, 1.2, bounds)]
+    events = yt2short.build_captions(beats, voices, 0.0)
+    assert events, "no caption events were built"
+    assert events[-1][1] <= 1.2 + yt2short.GAP + 1e-6
+    assert events[-1][1] > 1.0        # the hold still keeps the last line up a moment
+
+
+# ---------------------------------------------------------- 14. provider replies --
+def test_llm_text_unwraps_an_openai_envelope(monkeypatch):
+    """The keyless endpoint answers with an OpenAI-style envelope now. Returning it raw
+    put a JSON blob where the script should be, and the hook gate accepted it."""
+    for var in ("OPENAI_API_KEY", "GEMINI_API_KEY", "GROQ_API_KEY"):
+        monkeypatch.delenv(var, raising=False)
+    envelope = json.dumps({
+        "id": "pllns_abc", "object": "chat.completion",
+        "choices": [{"index": 0, "message": {"role": "assistant",
+                                              "content": "ثلاث اشتراكات.. توقف شهر"},
+                     "finish_reason": "stop"}],
+        "usage": {"total_tokens": 12},
+    }).encode("utf-8")
+    monkeypatch.setattr(yt2short, "http_post", lambda *a, **k: envelope)
+    assert yt2short.llm_text("اكتب هوك") == "ثلاث اشتراكات.. توقف شهر"
+
+
+def test_llm_text_returns_plain_text_unchanged(monkeypatch):
+    for var in ("OPENAI_API_KEY", "GEMINI_API_KEY", "GROQ_API_KEY"):
+        monkeypatch.delenv(var, raising=False)
+    monkeypatch.setattr(yt2short, "http_post", lambda *a, **k: b"just some words")
+    assert yt2short.llm_text("اكتب هوك") == "just some words"
+
+
+def test_hook_ok_rejects_a_raw_json_reply():
+    """A compact JSON envelope has almost no spaces, so it used to fit the word cap and
+    was accepted as the hook: the run then spoke it aloud."""
+    blob = json.dumps({"id": "pllns_abc", "object": "chat.completion",
+                       "choices": [{"message": {"content": "a b c"}}]})
+    assert yt2short.hook_ok(blob) is False
+
+
 # ---------------------------------------------------------- 13. edge-tts bounds --
 def test_tts_edge_asks_for_word_boundaries(monkeypatch, tmp_path):
     """edge-tts defaults to boundary="SentenceBoundary" (since 7.2.0), so the service
