@@ -1,0 +1,251 @@
+"""yt2short: the defects confirmed by reading the source.
+
+Each test states the bug it pins down. Nothing here calls a real model, whisper, yt-dlp
+or YouTube: llm_text is replaced with a fake and the HTTP cases use a local server.
+"""
+
+import json
+import subprocess
+import sys
+import threading
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+
+import pytest
+
+import yt2short
+
+ROOT = Path(yt2short.__file__).resolve().parent
+
+# A hook that passes every gate the code applies: 4 words, a 2-word first clause, and a
+# number word (خمسة), and every content word appears in TRANSCRIPT below.
+GOOD_HOOK = "خمسة ملايين.. فلوس ضايعة"
+# 14 words, so it is rejected as a hook but is still a well-formed sentence.
+BAD_HOOK = "خمسة ملايين دولار ضايعة في مشروع ما كان له أي معنى أصلاً من البداية"
+TRANSCRIPT = ("المشروع خسر خمسة ملايين دولار والفلوس ضايعة في حاجة ما تستاهل، "
+              "والناس اللي دفعت ما خدتش حاجة. " * 20)
+
+
+def _script(hook, beats=4):
+    out = [{"say": hook, "role": "hook", "visual": "a man at a desk"}]
+    for _ in range(beats - 2):
+        out.append({"say": " ".join(["كلمة"] * 20), "role": "analysis", "visual": "a chart"})
+    out.append({"say": " ".join(["رأي"] * 20), "role": "opinion", "visual": "a man"})
+    return json.dumps({"title": "عنوان", "beats": out}, ensure_ascii=False)
+
+
+class FakeLLM:
+    """Answers the three prompts the script step can send, and counts repairs."""
+
+    def __init__(self, script, good_hook=GOOD_HOOK, fail_repairs=0):
+        self.script = script
+        self.good_hook = good_hook
+        self.fail_repairs = fail_repairs
+        self.repairs = 0
+
+    def __call__(self, prompt):
+        if prompt.startswith("اكتب هوك واحد قصير"):
+            self.repairs += 1
+            return BAD_HOOK if self.repairs <= self.fail_repairs else self.good_hook
+        if prompt.startswith("من النص التالي"):
+            return self.good_hook
+        return self.script
+
+
+# ---------------------------------------------------------- 2. extractive hook --
+def test_extractive_hook_uses_the_hook_the_model_wrote(monkeypatch):
+    """require_figure was neither a parameter nor a global, so the NameError was caught
+    by the function's own except and every call fell to the mechanical fallback."""
+    beats = [{"say": "حاجة قديمة", "role": "hook", "visual": "v"},
+             {"say": "ب", "role": "clip", "visual": "v"}]
+    monkeypatch.setattr(yt2short, "llm_text", lambda prompt: GOOD_HOOK)
+    out = yt2short.extractive_hook(TRANSCRIPT, beats)
+    assert out[0]["say"] == GOOD_HOOK
+
+
+def test_extractive_hook_honours_require_figure(monkeypatch):
+    # a figure as a word, not as a digit: it passes the hook rule but fails --hook-figure
+    no_digit = "خمسة ملايين.. ضايعة"
+    beats = [{"say": "حاجة قديمة", "role": "hook", "visual": "v"}]
+    monkeypatch.setattr(yt2short, "llm_text", lambda prompt: no_digit)
+    assert yt2short.extractive_hook(TRANSCRIPT, beats, require_figure=False)[0]["say"] == no_digit
+    again = [{"say": "حاجة قديمة", "role": "hook", "visual": "v"}]
+    out = yt2short.extractive_hook(TRANSCRIPT, again, require_figure=True)
+    assert out[0]["say"] != no_digit
+
+
+# ---------------------------------------------------------------- 3. fix_hook --
+def test_fix_hook_does_not_edit_the_list_it_was_given(monkeypatch):
+    """fix_hook mutated beats[0]["say"] in place, so the caller's `fixed[0]["say"] !=
+    beats[0]["say"]` compared a value with itself and was always false."""
+    beats = [{"say": BAD_HOOK, "role": "hook", "visual": "v"},
+             {"say": "ب", "role": "analysis", "visual": "v"}]
+    before = json.dumps(beats, ensure_ascii=False)
+    monkeypatch.setattr(yt2short, "llm_text", lambda prompt: GOOD_HOOK)
+    fixed = yt2short.fix_hook(beats, "عنوان", transcript=TRANSCRIPT)
+    assert json.dumps(beats, ensure_ascii=False) == before
+    assert fixed[0]["say"] == GOOD_HOOK
+
+
+def test_write_script_returns_the_repaired_hook(monkeypatch):
+    monkeypatch.setattr(yt2short, "llm_text", FakeLLM(_script(BAD_HOOK)))
+    title, beats = yt2short.write_script(TRANSCRIPT, "عنوان", 40, 4)
+    assert beats[0]["say"] == GOOD_HOOK
+
+
+def test_write_script_returns_the_repair_from_the_last_resort(monkeypatch):
+    """The second call site compared the value with itself and then returned `best`,
+    which still held the rejected hook; a successful repair died as
+    RuntimeError("could not get a usable script")."""
+    monkeypatch.setattr(yt2short, "llm_text", FakeLLM(_script(BAD_HOOK), fail_repairs=6))
+    title, beats = yt2short.write_script(TRANSCRIPT, "عنوان", 40, 4)
+    assert beats[0]["say"] == GOOD_HOOK
+
+
+# -------------------------------------------------------------- 5. static_band --
+def _frames(tmp_path, n=4):
+    import numpy as np
+    from PIL import Image
+
+    rng = np.random.default_rng(7)
+    paths = []
+    for i in range(n):
+        arr = np.zeros((200, 100), dtype=np.uint8)
+        arr[:100, :] = rng.integers(0, 255, size=(100, 100), dtype=np.uint8)  # moves
+        band = np.zeros((40, 100), dtype=np.uint8)
+        band[::2, :] = 255      # burned-in text lines: static and edge-heavy
+        arr[120:160, :] = band
+        path = tmp_path / f"f{i}.png"
+        Image.fromarray(arr).save(path)
+        paths.append(path)
+    return paths
+
+
+def test_static_band_finds_the_burned_in_text(tmp_path):
+    """`if not rows_acc` tested a numpy array as a boolean inside a bare except, so the
+    function raised on every call, swallowed it, and returned None: it never did work."""
+    band = yt2short.static_band(_frames(tmp_path))
+    assert band is not None
+    y0, y1 = band
+    assert 0.55 <= y0 < y1 <= 0.9
+
+
+# ------------------------------------------------------------- 6. _download_to --
+def test_download_to_does_not_append_the_body_twice(tmp_path):
+    """A server that answers a Range request with 200 and no Content-Range sent the whole
+    body every time and the loop appended it again on each pass."""
+    body = bytes(range(256)) * 800          # 204 800 bytes
+    hits = {"n": 0}
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_GET(self):
+            hits["n"] += 1
+            payload = body if hits["n"] <= 3 else b""
+            self.send_response(200)         # ignores Range, no Content-Range
+            self.send_header("Content-Length", str(len(payload)))
+            self.end_headers()
+            self.wfile.write(payload)
+
+        def log_message(self, *args):
+            pass
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    dest = tmp_path / "media.bin"
+    try:
+        yt2short._download_to(f"http://127.0.0.1:{server.server_port}/v", dest,
+                              chunk=65536, timeout=10)
+    finally:
+        server.shutdown()
+        server.server_close()
+    assert dest.stat().st_size == len(body)
+    assert hits["n"] == 1
+
+
+# ------------------------------------------------------------ 9. condense gate --
+def test_script_sources_keeps_the_full_transcript_when_a_key_is_present(monkeypatch, tmp_path):
+    """condense() ran above 1,400 characters whether or not an API key existed, and the
+    fact check then checked against the lossy summary."""
+    long = "جملة طويلة من الفيديو. " * 200
+    assert len(long) > yt2short.DIGEST_BUDGET + 400
+
+    def boom(*args, **kwargs):
+        raise AssertionError("condense must not run when an API key is present")
+
+    monkeypatch.setattr(yt2short, "condense", boom)
+    writer, checker = yt2short.script_sources(long, tmp_path, has_key=True)
+    assert writer == long
+    assert checker == long
+
+
+def test_script_sources_digests_only_for_the_keyless_endpoint(monkeypatch, tmp_path):
+    long = "جملة طويلة من الفيديو. " * 200
+    monkeypatch.setattr(yt2short, "condense", lambda transcript, workdir: "ملخص")
+    writer, checker = yt2short.script_sources(long, tmp_path, has_key=False)
+    assert writer == "ملخص"
+    assert checker == long          # the fact check reads the transcript, not the digest
+
+
+def test_script_sources_leaves_a_short_transcript_alone(monkeypatch, tmp_path):
+    short = "نص قصير."
+    monkeypatch.setattr(yt2short, "condense", lambda *a, **k: "ملخص")
+    assert yt2short.script_sources(short, tmp_path, has_key=False) == (short, short)
+
+
+def test_the_fact_check_is_handed_the_transcript():
+    """Wiring check: the fact check must be called with the transcript side of
+    script_sources(), never with the digest that went to the writer."""
+    source = (ROOT / "yt2short.py").read_text(encoding="utf-8")
+    assert "script_source, check_source = script_sources(" in source
+    assert "fact_check(beats, check_source" in source
+
+
+# ------------------------------------------------------- 10. temp cache names --
+def test_path_stamp_is_the_same_in_another_process():
+    """hash() is salted per process, so the cache names changed on every run and the
+    cache never hit."""
+    code = ("import sys; sys.path.insert(0, %r); import yt2short; "
+            "print(yt2short._path_stamp('/a/b.mp4'))" % str(ROOT))
+    out = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True,
+                         cwd=str(ROOT), timeout=120)
+    assert out.returncode == 0, out.stderr
+    assert out.stdout.strip() == yt2short._path_stamp("/a/b.mp4")
+
+
+def test_no_builtin_hash_in_temp_cache_names():
+    source = (ROOT / "yt2short.py").read_text(encoding="utf-8")
+    assert "abs(hash(" not in source
+    assert source.count("_path_stamp(") >= 4       # the definition plus three call sites
+
+
+# -------------------------------------------------------------- 11. yunet order --
+def test_yunet_prefers_the_bundled_model():
+    bundled = str(ROOT / "yunet.onnx")
+    assert bundled in yt2short.YUNET_PATHS
+    assert yt2short.YUNET_PATHS.index(bundled) < yt2short.YUNET_PATHS.index("/tmp/y2.onnx")
+
+
+def test_yunet_uses_the_first_path_that_exists(monkeypatch, tmp_path):
+    import types
+
+    first = tmp_path / "bundled.onnx"
+    second = tmp_path / "fallback.onnx"
+    first.write_bytes(b"x")
+    second.write_bytes(b"y")
+    used = {}
+
+    class Detector:
+        @staticmethod
+        def create(path, *args, **kwargs):
+            used["path"] = path
+            return object()
+
+    fake_cv2 = types.ModuleType("cv2")
+    fake_cv2.FaceDetectorYN = Detector
+    monkeypatch.setitem(sys.modules, "cv2", fake_cv2)
+    monkeypatch.setattr(yt2short, "YUNET_PATHS", [str(first), str(second)])
+    monkeypatch.setattr(yt2short, "_YUNET", None)
+    monkeypatch.setattr(yt2short, "_YUNET_TRIED", False)
+    assert yt2short._yunet() is not None
+    assert used["path"] == str(first)
