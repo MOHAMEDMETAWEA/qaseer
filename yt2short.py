@@ -1054,9 +1054,10 @@ def llm_text(prompt):
             body.pop("model", None)
         try:
             raw = http_post(url, body, {}, timeout=180).decode("utf-8", errors="ignore")
-            if raw.strip() and not raw.lower().startswith("free limit"):
-                return raw
-            last = raw[:200]
+            text = _reply_text(raw)
+            if text.strip() and not text.lower().startswith("free limit"):
+                return text
+            last = text[:200]
         except urllib.error.HTTPError as e:
             detail = e.read().decode("utf-8", errors="ignore")
             last = detail[:200]
@@ -1088,6 +1089,37 @@ def llm_text(prompt):
         log(f"script provider busy ({str(last)[:90]}), waiting 50s")
         time.sleep(50)
     raise RuntimeError(f"script provider unavailable: {last}")
+
+
+def _reply_text(raw):
+    """The assistant text out of whatever shape the provider answered with.
+
+    The keyless endpoint used to answer with plain text and now answers with an
+    OpenAI-style envelope, {"choices": [{"message": {"content": "..."}}]}. Returning
+    the envelope put raw JSON where the script should be: it parsed as no script, it was
+    accepted as a hook (a JSON blob has few spaces, so it passed the word count), and it
+    would have been read aloud by the voice.
+    """
+    text = (raw or "").strip()
+    if not text.startswith("{"):
+        return raw
+    try:
+        data = json.loads(text)
+    except Exception:
+        return raw
+    if not isinstance(data, dict):
+        return raw
+    choices = data.get("choices")
+    if isinstance(choices, list) and choices and isinstance(choices[0], dict):
+        message = choices[0].get("message")
+        if isinstance(message, dict) and isinstance(message.get("content"), str) \
+                and message["content"].strip():
+            return message["content"]
+    for key in ("content", "text", "response"):
+        value = data.get(key)
+        if isinstance(value, str) and value.strip():
+            return value
+    return raw
 
 
 DIGEST_BUDGET = 1000        # measured: the keyless endpoint accepts ~1.2k chars and rejects ~1.9k
@@ -1191,6 +1223,10 @@ BANNED_OPENERS = (
 def hook_ok(say):
     """The opening beat must start inside the idea: no greeting, no preamble."""
     t = (say or "").strip()
+    if t.startswith("{") or t.startswith("["):
+        # a model reply that arrived as raw JSON is not a hook. It used to pass here:
+        # a compact JSON envelope contains almost no spaces, so it fitted the word cap.
+        return False
     if len(t.split()) < 3:
         return False
     for g in BANNED_OPENERS:
@@ -1315,6 +1351,11 @@ def hook_supported(hook, transcript):
            f"TRANSCRIPT:\n{transcript[:3500]}\n\nHOOK:\n{hook}")
     try:
         d = extract_json(llm_text(ask))
+        if not isinstance(d, dict) or "supported" not in d:
+            # a reply with no verdict is not a pass, and not a silent "" either: the log
+            # used to read "NOT supported ()" with no reason at all
+            log("hook traceability check carried no verdict: treated as unsupported")
+            return False, "the checker's reply carried no verdict"
         ev = (d.get("evidence") or "").strip()
         why = (d.get("why") or "").strip()
         ok = bool(d.get("supported")) and len(ev.split()) >= 4
@@ -2018,7 +2059,10 @@ def build_captions(beats, voices, start_offset):
             nxt = events[i + 1][0]
             e0 = max(e0, nxt - 0.02)      # the band is never empty between lines
         else:
-            e0 = e0 + 8.0                 # nor during the trailing hold after the voice
+            # the trailing hold keeps the last line up for a moment after the voice, but
+            # it must never outlive the render: a flat +8.0s put the last caption 7.2s
+            # past the end of a 27s short, so the end is clamped to the video's length
+            e0 = min(e0 + 8.0, t)
         held.append((s0, e0) + tuple(ev[2:]))
     return held
 
