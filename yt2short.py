@@ -59,6 +59,17 @@ def log(msg):
     print(f"[yt2short] {msg}", flush=True)
 
 
+def _path_stamp(*parts):
+    """A stable fragment for a temp cache filename.
+
+    Built-in hash() is salted per process (PYTHONHASHSEED), so a name made from it
+    changes on every run and a cache written by one run is never found by the next.
+    sha256 of the same input is the same string in every process.
+    """
+    raw = "|".join(str(p) for p in parts)
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:16]
+
+
 def run(cmd, **kw):
     p = subprocess.run(cmd, capture_output=True, text=True, **kw)
     if p.returncode != 0:
@@ -270,7 +281,7 @@ def transcribe_file(path, model_name=None):
             candidates.append("small")
         last = ""
         for name in candidates:
-            out = Path(tempfile.gettempdir()) / f"tr_{abs(hash(str(path)))}.txt"
+            out = Path(tempfile.gettempdir()) / f"tr_{_path_stamp(path)}.txt"
             env = dict(os.environ, YT2SHORT_IN_CHILD="1", YT2SHORT_WHISPER_MODEL=name)
             p = subprocess.run([sys.executable, __file__, "--transcribe-only", str(path),
                                 "--transcribe-out", str(out)],
@@ -331,7 +342,7 @@ def transcribe_timed(path):
         stamp = f"{path}:{Path(path).stat().st_size}:{int(Path(path).stat().st_mtime)}"
     except Exception:
         stamp = str(path)
-    cache = Path(tempfile.gettempdir()) / f"timed_cache_{abs(hash(stamp))}.json"
+    cache = Path(tempfile.gettempdir()) / f"timed_cache_{_path_stamp(stamp)}.json"
     if cache.exists():
         try:
             d = json.loads(cache.read_text(encoding="utf-8"))
@@ -339,7 +350,7 @@ def transcribe_timed(path):
             return d["text"], d["segs"]
         except Exception:
             pass
-    out = Path(tempfile.gettempdir()) / f"tr_timed_{abs(hash(str(path)))}.jsonl"
+    out = Path(tempfile.gettempdir()) / f"tr_timed_{_path_stamp(path)}.jsonl"
     old = os.environ.get("YT2SHORT_TIMED_OUT")
     os.environ["YT2SHORT_TIMED_OUT"] = str(out)
     try:
@@ -819,8 +830,13 @@ def _download_to(url, path, timeout=900, chunk=4 * 1024 * 1024):
             h["Range"] = f"bytes={start}-{start + chunk - 1}"
             req = urllib.request.Request(url, headers=h)
             with urllib.request.urlopen(req, timeout=timeout) as r:
+                cr = r.headers.get("Content-Range") or ""
+                # a server that ignores Range answers 200 with the whole body and no
+                # Content-Range. Treating that as a range would append the same bytes
+                # again on the next pass, and again, until the file was a multiple of
+                # the source. Only 206 with a Content-Range is a real partial answer.
+                partial = (getattr(r, "status", 200) == 206) and bool(cr)
                 if total is None:
-                    cr = r.headers.get("Content-Range") or ""
                     m = re.search(r"/(\d+)", cr)
                     total = int(m.group(1)) if m else None
                 data = r.read()
@@ -828,6 +844,8 @@ def _download_to(url, path, timeout=900, chunk=4 * 1024 * 1024):
                 break
             fh.write(data)
             start += len(data)
+            if not partial:
+                break
             if total is not None and start >= total:
                 break
             if len(data) < chunk and total is None:
@@ -1116,6 +1134,29 @@ def condense(transcript, workdir, budget=DIGEST_BUDGET):
     return " ".join(out)
 
 
+def script_sources(transcript, workdir, has_key):
+    """(what the script writer reads, what the fact check reads).
+
+    The digest is a workaround for the keyless endpoint's prompt limit, not a
+    summarisation step: with an API key the writer gets the whole transcript. The
+    checker gets the whole transcript either way - it decides whether a beat is
+    supported, and a summary can drop the very claim it is asked to verify, which
+    makes it delete true beats and keep unsupported ones.
+    """
+    if has_key or len(transcript) <= DIGEST_BUDGET + 400:
+        return transcript, transcript
+    try:
+        return condense(transcript, workdir), transcript
+    except (Exception, SystemExit) as e:
+        # The digest is an optimisation, never a gate. A free text service that answers
+        # 400 to a chunk used to end the whole run before the script step ever ran, so a
+        # long video could not be made at all on a night the provider was unhappy. Keep
+        # the full transcript and let this step decide: if the provider still refuses,
+        # the caller builds the extractive script from the source's own sentences.
+        log(f"digest failed ({str(e)[:120]}); keeping the full transcript")
+        return transcript, transcript
+
+
 def extract_json(text):
     start = text.find("{")
     if start < 0:
@@ -1293,11 +1334,16 @@ def hook_supported(hook, transcript):
         return False, f"the checker's reply could not be read ({str(e)[:40]})"
 
 
-def extractive_hook(transcript, beats):
+def extractive_hook(transcript, beats, require_figure=False):
     """Last resort: a hook cut from the source's own words, compressed but never added to.
 
     A source must always yield a file, and the file must never be false, so when the
     writer cannot produce a traceable hook the hook is taken from the source itself.
+
+    `require_figure` is the run's --hook-figure flag: when it is on, a hook with no
+    figure is rejected here too. It used to be read from a name this function never
+    had, so the NameError was caught by the except below and the model-written hook
+    path could never run - every call fell straight to the mechanical fallback.
     """
     ask = ("من النص التالي، انسخ أول ادعاء جوهري يقوله المصدر وصغه هوك من تسع كلمات أو "
            "أقل: جزء أول من ثلاث أو أربع كلمات، بعده (..)، وبعده بقية الهوك. لا تضف أي "
@@ -1350,6 +1396,13 @@ def fix_hook(beats, title="", why="", transcript="", require_figure=False):
     Cheaper and safer than rewriting the whole script, and it keeps the analysis the
     fact-check already approved.
     """
+    # The caller decides whether a repair happened by comparing the hook it passed in
+    # with the hook it gets back, so the input is never edited in place: mutating
+    # beats[0]["say"] made that comparison compare a value with itself, so a repair
+    # that worked was reported as "no repair" and the run died on the next line.
+    out = [dict(b) for b in beats]
+    if not out:
+        return out
     ask = ("اكتب هوك واحد قصير بالعربية العراقية المبسطة لفيديو عنوانه: " + (title or "") +
            ("\nالمصدر يقول حرفياً: " + transcript[:1200] if transcript else "") +
            "\nالهوك لازم يكون مبنياً على شي يقوله المصدر فعلاً، بلا أي نتيجة أو مقارنة "
@@ -1366,14 +1419,14 @@ def fix_hook(beats, title="", why="", transcript="", require_figure=False):
             h = (llm_text(ask) or "").strip().splitlines()[0].strip().strip('"').strip("«»")
         except Exception as e:
             log(f"hook repair failed ({str(e)[:60]})")
-            return beats
+            return out
         if (h and hook_ok(h) and len(h.split()) <= HOOK_MAX_WORDS
                 and hook_clause_words(h) <= HOOK_CLAUSE_WORDS):
             log(f"hook repaired: {h!r}")
-            beats[0]["say"] = h
-            return beats
+            out[0]["say"] = h
+            return out
         log(f"repaired hook rejected ({len(h.split())} words): {h[:50]!r}")
-    return beats
+    return out
 
 
 NUMBER_WORDS = ("صفر", "واحد", "اثنين", "ثلاثة", "أربعة", "اربعة", "خمسة", "خمس", "ستة",
@@ -1631,7 +1684,8 @@ def write_script(transcript, title, target_sec, n_beats, require_figure=False):
         fixed = fix_hook(best[1], title, transcript=transcript)
         if (fixed[0]["say"] != best[1][0]["say"]
                 and len(fixed[0]["say"].split()) <= HOOK_MAX_WORDS):
-            return best
+            # the repaired beats, not `best`: best still holds the rejected hook
+            return best[0], fixed
     raise RuntimeError("could not get a usable script")
 
 
@@ -2253,8 +2307,8 @@ def _face_cascade():
 
 _YUNET = None
 _YUNET_TRIED = False
-YUNET_PATHS = [os.environ.get("YT2SHORT_YUNET", ""), "/tmp/y2.onnx",
-               str(Path(__file__).parent / "yunet.onnx")]
+YUNET_PATHS = [os.environ.get("YT2SHORT_YUNET", ""),
+               str(Path(__file__).parent / "yunet.onnx"), "/tmp/y2.onnx"]
 
 
 def _yunet():
@@ -2431,7 +2485,10 @@ def static_band(frames):
             rows = ((np.abs(a - b) < 4) & (g > 30)).mean(axis=1)
             rows_acc = rows if rows_acc is None else rows_acc + rows
             pairs += 1
-        if not rows_acc or pairs == 0:
+        if rows_acc is None or pairs == 0:
+            # rows_acc is a numpy array: `not rows_acc` raises ValueError for anything
+            # with more than one element, the bare except below swallowed it, and this
+            # function then returned None on every call - the band was never detected.
             return None
         rows = rows_acc / pairs
         h = len(rows)
@@ -3580,21 +3637,11 @@ def main():
         _has_key = bool(os.environ.get("OPENAI_API_KEY") or os.environ.get("GEMINI_API_KEY")
                         or os.environ.get("GROQ_API_KEY"))
         try:
-            if len(transcript) > DIGEST_BUDGET + 400:
-                try:
-                    transcript = condense(transcript, workdir)
-                except (Exception, SystemExit) as e:
-                    # The digest is an optimisation, never a gate. A free text service that
-                    # answers 400 to a chunk used to end the whole run before the script step
-                    # ever ran, so a long video could not be made at all on a night the
-                    # provider was unhappy. Keep the full transcript and let this step decide:
-                    # if the provider still refuses, the except below builds the extractive
-                    # script from the source's own sentences instead.
-                    log(f"digest failed ({str(e)[:120]}); keeping the full transcript")
-            short_title, beats = write_script(transcript, title, target, args.beats,
+            script_source, check_source = script_sources(transcript, workdir, _has_key)
+            short_title, beats = write_script(script_source, title, target, args.beats,
                                               require_figure=args.hook_figure)
             if not args.no_fact_check:
-                beats = fact_check(beats, transcript, target, args.beats)
+                beats = fact_check(beats, check_source, target, args.beats)
         except (RuntimeError, SystemExit) as e:
             if _has_key:
                 raise
@@ -3657,7 +3704,7 @@ def main():
             log(f"hook rejected: {why}")
         if not ok:
             # never ship an invented hook and never ship nothing: take one from the source
-            beats = extractive_hook(transcript, beats)
+            beats = extractive_hook(transcript, beats, require_figure=args.hook_figure)
             ok, why = hook_supported(beats[0]["say"], transcript)
         if not ok:
             refuse_script([f"no traceable hook could be produced: {why or 'unsupported'}"],

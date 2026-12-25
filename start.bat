@@ -94,7 +94,10 @@ if not defined FF (
     exit /b 1
   )
 )
-set PATH=%ROOT%ffmpeg\bin;%PATH%
+set PATH=%RT%;%RT%\Scripts;%ROOT%ffmpeg\bin;%PATH%
+REM runtime\Scripts is where pip puts the console scripts: yt-dlp.exe lives there, and
+REM yt2short finds it with shutil.which, i.e. through PATH. Without this line the
+REM bundled yt-dlp is invisible to the pipeline and ingest fails with "yt-dlp not installed".
 echo [2/4] ffmpeg OK (%FF%) >> "%LOG%"
 echo  ffmpeg: تمام
 
