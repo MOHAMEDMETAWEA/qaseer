@@ -19,6 +19,7 @@ Configuration (environment or config.bat):
   YT2SHORT_HABIBI_MODEL_DIR  where model_100000.safetensors + vocab.txt live
   YT2SHORT_HABIBI_CACHE      per-line wav cache (repeat renders are free)
   YT2SHORT_HABIBI_NFE        denoising steps, default 32
+  YT2SHORT_HABIBI_DTYPE      bf16 (default) or fp32 for the CPU compute dtype
 """
 
 import hashlib
@@ -212,8 +213,26 @@ def _download(url, dest):
     os.replace(tmp, dest)
 
 
-def load_engine(cfg, log=print):
-    """Build the DiT in bfloat16 and stream the checkpoint into it. Cached."""
+def resolve_dtype(dtype=None):
+    """The DiT compute dtype on the CPU: "fp32" or "bf16".
+
+    The argument wins, then YT2SHORT_HABIBI_DTYPE, then bf16 - the dtype the model was
+    measured with. Anything unrecognised stays bf16 instead of raising: a typo in an
+    environment variable must not stop the voice from loading.
+    """
+    want = str(dtype or os.environ.get("YT2SHORT_HABIBI_DTYPE") or "bf16").strip().lower()
+    return {"fp32": "fp32", "float32": "fp32",
+            "bf16": "bf16", "bfloat16": "bf16"}.get(want, "bf16")
+
+
+def load_engine(cfg, log=print, dtype=None):
+    """Build the DiT in bfloat16 and stream the checkpoint into it. Cached.
+
+    `dtype` is "fp32" or "bf16" for the CPU path (see resolve_dtype). It used to be
+    read from a name that was never defined here, so every CPU load died with
+    NameError and the caller quietly fell back to edge-tts: the cloned voice could
+    only ever run on a machine with a GPU.
+    """
     global _ENGINE
     if _ENGINE is not None:
         return _ENGINE
@@ -266,7 +285,9 @@ def load_engine(cfg, log=print):
         cap = torch.cuda.get_device_capability(0)
         torch_dtype = torch.bfloat16 if cap[0] >= 8 else torch.float16
     else:
-        torch_dtype = torch.float32 if dtype == "fp32" else torch.bfloat16
+        # CPU: bf16 unless fp32 is asked for. resolve_dtype is the only reader of that
+        # choice, so no bare name is left to raise here.
+        torch_dtype = torch.float32 if resolve_dtype(dtype) == "fp32" else torch.bfloat16
     log(f"voice: dtype {torch_dtype} on {device}")
     if torch_dtype is torch.bfloat16:
         torch.set_default_dtype(torch_dtype)

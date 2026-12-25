@@ -89,6 +89,11 @@ HABIBI = VOICES["habibi"]
 
 VOICEOVER_DIR = Path(os.environ.get("YT2SHORT_VOICEOVER_DIR") or (BASE / "voiceovers"))
 MAX_CONCURRENT = int(os.environ.get("YT2SHORT_MAX_JOBS", "2"))
+# A pipeline child that never returns would hold one of those slots for ever.
+JOB_TIMEOUT = int(os.environ.get("YT2SHORT_JOB_TIMEOUT", "7200"))
+# The upload cap is 300 MB; a zip can still expand to gigabytes, so the unpacked bytes
+# get their own cap (the Colab wavs are already compressed, so 2x the upload is roomy).
+MAX_UNPACK_BYTES = int(os.environ.get("YT2SHORT_MAX_UNPACK_BYTES", str(600 * 1024 * 1024)))
 JOB_TTL = 3 * 3600
 
 app = FastAPI(title="yt2short")
@@ -194,6 +199,29 @@ def workdir_for(job_id):
     return d
 
 
+def _kill_child(proc, flag=None):
+    """Stop a pipeline child that ran past JOB_TIMEOUT."""
+    if flag is not None:
+        flag.set()
+    try:
+        proc.kill()
+    except Exception:
+        pass
+
+
+def _wait_child(proc, timeout):
+    """Wait for a child, but never without a limit."""
+    try:
+        return proc.wait(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        _kill_child(proc)
+        try:
+            proc.wait(timeout=30)
+        except Exception:
+            pass
+        return None
+
+
 def set_stage(job, idx, percent):
     job["step"] = idx
     job["percent"] = max(job["percent"], percent)
@@ -255,6 +283,7 @@ def run_pipeline(job_id, kind, source, duration, phase="full", script_path=None)
         cmd += ["--script-file", str(script_path)]
     log_path = wd / "pipeline.log"
     tail = []
+    timed_out = threading.Event()
     try:
         with open(log_path, "w", encoding="utf-8") as lf:
             proc = subprocess.Popen(
@@ -262,17 +291,30 @@ def run_pipeline(job_id, kind, source, duration, phase="full", script_path=None)
                 text=True, encoding="utf-8", errors="replace", cwd=str(BASE),
                 env={**os.environ, "PYTHONUTF8": "1", "PYTHONIOENCODING": "utf-8"},
             )
-            for line in proc.stdout:
-                lf.write(line)
-                lf.flush()
-                tail.append(line.rstrip())
-                tail[:] = tail[-60:]
-                low = line.lower()
-                for marker, idx, pct in STAGE_MARKERS:
-                    if marker in low:
-                        set_stage(job, idx, pct)
-                        break
-            code = proc.wait()
+            # The watchdog covers the read loop as well as the wait: a child that stops
+            # printing blocks this loop with no timeout at all, so a wait-only limit
+            # would still leave a stuck job holding its queue slot for ever.
+            timer = threading.Timer(JOB_TIMEOUT, _kill_child, args=(proc, timed_out))
+            timer.daemon = True
+            timer.start()
+            try:
+                for line in proc.stdout:
+                    lf.write(line)
+                    lf.flush()
+                    tail.append(line.rstrip())
+                    tail[:] = tail[-60:]
+                    low = line.lower()
+                    for marker, idx, pct in STAGE_MARKERS:
+                        if marker in low:
+                            set_stage(job, idx, pct)
+                            break
+            finally:
+                timer.cancel()
+            code = _wait_child(proc, 60)
+        if timed_out.is_set():
+            job["status"] = "error"
+            job["error"] = friendly("the job passed its time limit and was stopped")
+            return
         if phase == "script":
             sf = wd / "script.json"
             if code != 0 or not sf.exists():
@@ -511,7 +553,8 @@ async def api_render(payload: dict):
             "id": new_id, "kind": parent["kind"], "source": parent["source"],
             "url": parent.get("url"), "duration": parent["duration"], "status": "queued",
             "step": 0, "percent": 1, "error": None, "path": None,
-            "voice_engine": parent.get("voice_engine") or "edge",
+            "voice_engine": (_engine_of(payload) if (payload or {}).get("voice_engine")
+                             else (parent.get("voice_engine") or "edge")),
             "voice_dir": _voiceover_path(payload.get("voice_dir")),
             "title": parent.get("title"), "phase": "full", "script_path": str(script_path),
             "created": time.time(), "stage_since": time.time(),
@@ -595,22 +638,45 @@ async def api_voiceover(file: UploadFile = File(...)):
                 shutil.rmtree(d, ignore_errors=True)
                 return JSONResponse({"error": "الملف كبير أوي (الحد 300 ميجا)."}, status_code=400)
             fh.write(chunk)
+    too_big = False
     try:
         import zipfile
         with zipfile.ZipFile(zpath) as z:
-            for m in z.namelist():
+            written = 0
+            for info in z.infolist():
+                m = info.filename
                 base = Path(m).name
                 if not base.lower().endswith(".wav"):
                     continue
                 if base.startswith(".") or "/.." in m:
                     continue
+                # The cap above is on the upload. The declared member size is checked
+                # before anything is written, and the bytes actually written are counted
+                # as well, because the declared size is a claim from the archive.
+                if written + max(0, int(info.file_size or 0)) > MAX_UNPACK_BYTES:
+                    too_big = True
+                    break
                 with z.open(m) as src, open(d / base, "wb") as out:
-                    shutil.copyfileobj(src, out)
+                    while True:
+                        buf = src.read(1024 * 1024)
+                        if not buf:
+                            break
+                        written += len(buf)
+                        if written > MAX_UNPACK_BYTES:
+                            too_big = True
+                            break
+                        out.write(buf)
+                if too_big:
+                    break
     except Exception as e:
         shutil.rmtree(d, ignore_errors=True)
         return JSONResponse({"error": f"مقدرتش أفتح الـzip ({type(e).__name__})."}, status_code=400)
     finally:
         zpath.unlink(missing_ok=True)
+    if too_big:
+        shutil.rmtree(d, ignore_errors=True)
+        return JSONResponse({"error": "الصوت لما ينفك أكبر من الحد المسموح. ارفع ملف أصغر."},
+                            status_code=400)
     lines = sorted(d.glob("line_*.wav"))
     if not lines:
         shutil.rmtree(d, ignore_errors=True)
