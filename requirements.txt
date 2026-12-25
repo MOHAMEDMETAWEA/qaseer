@@ -1,6 +1,8 @@
 yt-dlp>=2026.1.1
 gTTS>=2.5.1
-edge-tts>=7.0.0
+# 7.2.0 is the first release with Communicate(boundary=...); without it the service
+# sends sentence boundaries only and the captions lose their word timings
+edge-tts>=7.2.0
 requests>=2.31.0
 fastapi>=0.115
 uvicorn[standard]>=0.30

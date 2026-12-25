@@ -1695,7 +1695,11 @@ def tts_edge(text, out_mp3, voice):
     import edge_tts
 
     async def go():
-        comm = edge_tts.Communicate(text, voice, rate="+6%")
+        # boundary="WordBoundary" is what makes the service send per-word timings.
+        # edge-tts defaults to SentenceBoundary, so without it the stream carries no
+        # WordBoundary metadata at all, bounds comes back empty, and the captions fall
+        # back to proportional timing - the drift this function exists to avoid.
+        comm = edge_tts.Communicate(text, voice, rate="+6%", boundary="WordBoundary")
         audio, bounds = b"", []
         async for ch in comm.stream():
             if ch["type"] == "audio":
