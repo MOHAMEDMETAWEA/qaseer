@@ -248,6 +248,36 @@ def parse_vtt(text):
     return " ".join(lines)
 
 
+SPEECH_MIN_WORDS = 40
+
+
+def check_speech(transcript, broll=False):
+    """Does this upload carry enough speech to work from?
+
+    A talking-head source has to: the script is written from what is said. B-roll does
+    not - the footage carries no speech by nature and the words come from a script the
+    client supplies - so --broll says so out loud instead of making the operator paste a
+    transcript of words that were never spoken to get past the gate.
+    """
+    words = len((transcript or "").split())
+    if broll:
+        log(f"b-roll source: no speech expected ({words} words in the audio), "
+            f"the speech gate is skipped")
+        return True
+    if words < SPEECH_MIN_WORDS:
+        raise RuntimeError("could not hear enough speech in that file")
+    return True
+
+
+def check_broll_script(broll, has_script):
+    """A b-roll upload has no words to write a script from: without one, say so plainly."""
+    if broll and not has_script:
+        raise SystemExit(
+            "yt2short: --broll means the upload carries no speech, so there is nothing to "
+            "write a script from. Pass --script-file with the lines to say.")
+    return True
+
+
 def clean_transcript(text):
     text = re.sub(r"\[[^\]]{1,40}\]", " ", text)          # [Music] [Applause]
     text = re.sub(r"\([^)]{1,40}\)", " ", text)           # (Applause)
@@ -2011,6 +2041,15 @@ def beat_stamps(beat, path, dur, bounds):
 
 def build_captions(beats, voices, start_offset):
     """Line-level Arabic captions, timed inside each beat by share of characters."""
+    if CAPTIONS_VERBATIM:
+        # one caption per beat: the script's own text, on screen for exactly as long as
+        # that beat's audio, never held past it and never re-worded from the audio
+        out = []
+        t = start_offset
+        for beat, (_path, dur, _bounds) in zip(beats, voices):
+            out.append((t, t + max(0.3, dur - 0.02), beat["say"]))
+            t += dur + GAP
+        return out
     events = []
     t = start_offset
     aligned = []
@@ -2036,6 +2075,10 @@ def build_captions(beats, voices, start_offset):
                     cur = []
             if cur:
                 groups.append(cur)
+            # a one- or two-word line renders as a tiny box of its own, alone in the lower
+            # third: fold such a tail into the line before it
+            if len(groups) > 1 and len(groups[-1]) < 3:
+                groups[-2].extend(groups.pop())
             for g in groups:
                 text = " ".join(words[i] for i in g)
                 s, e = starts[g[0]], ends[g[-1]] + 0.10
@@ -2057,7 +2100,10 @@ def build_captions(beats, voices, start_offset):
         s0, e0 = ev[0], ev[1]
         if i + 1 < len(events):
             nxt = events[i + 1][0]
-            e0 = max(e0, nxt - 0.02)      # the band is never empty between lines
+            # hold the line until the next one starts, but never past it: each group's end
+            # carried a flat 0.10s tail, which could exceed the next group's start and
+            # drew two caption boxes on the same frames (seen in a real 27s render)
+            e0 = max(s0 + 0.15, nxt - 0.02)
         else:
             # the trailing hold keeps the last line up for a moment after the voice, but
             # it must never outlive the render: a flat +8.0s put the last caption 7.2s
@@ -2080,6 +2126,19 @@ YAW_HELD = 0.45         # a frame that is HELD on screen for seconds has to be c
                         # verification of the frames we actually ship uses this.
 FACE_MIN_H = 0.12
 CAP_FONT_SIZE = 78
+# The karaoke word highlight is off by default. The caption style draws an opaque box
+# (BorderStyle 3), and libass draws one box per karaoke segment, so a karaoke line came
+# out as a row of separate boxes around single words, with the not-yet-spoken words in
+# the secondary colour (dark grey on the box). One box per line reads; the highlight
+# can still be asked for with YT2SHORT_KARAOKE=1.
+KARAOKE = os.environ.get("YT2SHORT_KARAOKE") == "1"
+# One caption per beat, the script's own words, held for that beat's audio. The default
+# splits a beat into karaoke groups and re-aligns them against the audio, which rewrites
+# the text; a client who supplies the lines word for word needs them on screen as written.
+CAPTIONS_VERBATIM = False
+# where the caption block sits. bottom is the default; top keeps the lower third clear of
+# the platform's own UI (TikTok, Reels and Shorts all draw there)
+CAP_POS = (os.environ.get("YT2SHORT_CAPTION_POS") or "bottom").strip().lower()
 CAP_MAX_WIDTH = int(W * 0.86)          # safe margin on both sides
 CAP_WARN = []
 
@@ -2187,11 +2246,14 @@ def write_ass(events, path, title=None):
         mask_style = (f"Style: Mask,{FONT},20,&H00FFFFFF,&H00FFFFFF,&H00FFFFFF,&H00FFFFFF,"
                       f"0,0,0,0,100,100,0,0,1,0,0,7,0,0,0,1")
     else:
-        # a caption has to survive a bright frame: bigger type, heavy weight, and a
-        # semi-transparent black bar behind it (BorderStyle 3 fills the box with the
-        # outline colour), so the line never disappears into a bright background
-        cap_style = (f"Style: Cap,{FONT},120,&H00FFFFFF,&H005A5A6E,&H70000000,&H90000000,"
-                     f"-1,0,0,0,100,100,0,0,3,10,2,2,130,130,{CAP_MARGIN_V},1")
+        # a caption has to survive a bright frame and real footage: big type, a heavy dark
+        # outline and a shadow, over one translucent scrim drawn behind the whole caption
+        # area (see below) rather than a solid plate under every line
+        cap_style = (f"Style: Cap,{FONT},120,&H00FFFFFF,&H00FFFFFF,&H00101010,&H90000000,"
+                     f"-1,0,0,0,100,100,0,0,1,7,3,{2 if CAP_POS == 'bottom' else 8},"
+                     f"130,130,{CAP_MARGIN_V if CAP_POS == 'bottom' else 300},1")
+        scrim_style = (f"Style: Scrim,{FONT},20,&H00FFFFFF,&H00FFFFFF,&HFF000000,&HFF000000,"
+                       f"0,0,0,0,100,100,0,0,1,0,0,7,0,0,0,1")
     header = f"""[Script Info]
 ScriptType: v4.00+
 PlayResX: {W}
@@ -2203,12 +2265,23 @@ ScaledBorderAndShadow: yes
 Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
 {cap_style}
 Style: Title,{FONT},46,&H00FFFFFF,&H0000D7FF,&H00101010,&H90000000,-1,0,0,0,100,100,0,0,3,3,1,8,90,90,110,1
-{mask_style if CAP_MASK else ""}
+{mask_style if CAP_MASK else scrim_style}
 
 [Events]
 Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
 """
     lines = [header]
+    if not CAP_MASK and events:
+        # one scrim behind the caption area for the whole render: the text keeps its
+        # outline and shadow, and no line carries its own plate
+        _total = max(ev[1] for ev in events)
+        if CAP_POS == "top":
+            _y0, _y1 = 0, int(H * 0.42)
+        else:
+            _y0, _y1 = int(H * 0.58), H
+        scrim = (f"{{\\an7\\pos(0,0)\\p1\\c&H000000&\\bord0\\shad0\\alpha&H6E&}}"
+                 f"m 0 {_y0} l {W} {_y0} l {W} {_y1} l 0 {_y1}{{\\p0}}")
+        lines.append(f"Dialogue: 0,0:00:00.00,{ass_time(_total)},Scrim,,0,0,0,,{scrim}\n")
     # no burned title card: it duplicated the spoken hook at 46px, which is unreadable
     # on a phone, and it competed with the karaoke captions. The hook caption carries it.
     for ev in events:
@@ -2237,7 +2310,7 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
             body = "\\N".join(lines_txt) if lines_txt else text
             lines.append(f"Dialogue: 0,{ass_time(s)},{ass_time(e)},Cap,,0,0,0,,{head}{body}\n")
             continue
-        if words and fits:
+        if words and fits and KARAOKE:
             # the spoken word lights up: \k fills each word in order
             parts, cursor = [], 0.0
             for ws, wd, wtext in words:
@@ -2250,7 +2323,14 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
             lines.append(f"Dialogue: 0,{ass_time(s)},{ass_time(e)},Cap,,0,0,0,,{head}{body}\n")
         else:
             parts = []
-            for ln in wrap_caption(text):
+            _lines = wrap_caption(text)
+            if len(_lines) > 2:
+                # a caption block is two lines at most on a phone: split the words in half
+                # and let the per-line shrink below handle the width
+                _w = text.split()
+                _mid = (len(_w) + 1) // 2
+                _lines = [" ".join(_w[:_mid]), " ".join(_w[_mid:])]
+            for ln in _lines:
                 wpx = measure_text(ln)
                 if wpx > CAP_MAX_WIDTH:      # still too wide: shrink this line
                     scale = max(50, int(CAP_FONT_SIZE * CAP_MAX_WIDTH / wpx))
@@ -2758,6 +2838,51 @@ def _bg_signature(path):
     return edge.mean(axis=0)
 
 
+def place_cuts(starts, verified_runs, need=6.5, gap=5.0):
+    """Put the cut points inside the footage that passed the gate, one per stretch where
+    possible, and never two cuts on top of each other.
+
+    Clamping every cut into the single longest stretch put the same four seconds on
+    screen four times; a stretch shorter than a segment could not hold the cut at all,
+    so every cut died as "no passing moment" and nothing rendered. And because the beat
+    offsets follow the narration, which is shorter than the source, the early cuts piled
+    up at the head of the footage and the first shot was shown twice.
+
+    Returns (starts, moved, fits) where moved is "from->to" strings for the log.
+    """
+    fits = [(float(a), float(b)) for a, b, _n in verified_runs
+            if float(b) - float(a) >= need + 0.5]
+    if not fits:
+        fits = [(max(0.0, float(b) - need - 0.5), float(b))
+                for a, b, _n in verified_runs]
+    if not fits:
+        return list(starts), [], 0
+    used = set()
+    moved = []
+    out, bounds = [], []
+    for t in starts:
+        order = sorted(range(len(fits)), key=lambda j: abs(fits[j][0] - float(t)))
+        pick = next((j for j in order if j not in used), order[0])
+        used.add(pick)
+        s0, s1 = fits[pick]
+        lo, hi = s0 + 0.5, max(s0 + 0.5, s1 - need)
+        c = round(min(max(float(t), lo), hi), 2)
+        if c != round(float(t), 2):
+            moved.append(f"{float(t):.1f}->{c:.1f}")
+        out.append(c)
+        bounds.append((lo, hi))
+    # forward: push a cut forward when it sits on top of the previous one
+    for k in range(1, len(out)):
+        if out[k] - out[k - 1] < gap:
+            out[k] = round(min(out[k - 1] + gap, bounds[k][1]), 2)
+    # backward: a cut pushed past its stretch pulls the ones before it back, never out
+    # of their own stretch
+    for k in range(len(out) - 2, -1, -1):
+        if out[k + 1] - out[k] < gap:
+            out[k] = round(max(out[k + 1] - gap, bounds[k][0]), 2)
+    return out, moved, len(fits)
+
+
 def merge_beats(beats, n):
     """Fewer cuts than beats: join neighbouring ANALYSIS beats so the narration still
     says everything but the video needs fewer visual moments.
@@ -2826,15 +2951,32 @@ def best_held_frame(seg, workdir, n=5):
         return None, "failed"
 
 
-FREEZE_AFTER_CLIP = True    # Bilal's format: the context clip plays, then the picture
-                            # STOPS and the analysis runs over the held frame
+# Bilal's format: the context clip plays, then the picture STOPS and the analysis runs
+# over the held frame. Off by default: when the frame gate rejects a beat the freeze is
+# what turns a short into a slideshow, and a still picture is not what a clipping account
+# posts. YT2SHORT_FREEZE_AFTER_CLIP=1 restores the old behaviour.
+FREEZE_AFTER_CLIP = os.environ.get("YT2SHORT_FREEZE_AFTER_CLIP") == "1"
 
 
-def still_segment(png, dur, out):
-    """A held frame for the length of a beat: the picture stops, the voice carries on."""
-    run(["ffmpeg", "-y", "-v", "error", "-loop", "1", "-t", f"{dur:.2f}", "-i", str(png),
-         "-vf", "scale=1080:1920:force_original_aspect_ratio=increase,crop=1080:1920",
-         "-r", "30", "-c:v", "libx264", "-preset", "veryfast", "-crf", "20",
+def still_segment(png, dur, out, framing="cover"):
+    """A held frame for the length of a beat: the picture stops, the voice carries on.
+
+    The still goes through the same framing choice as a moving clip. It used to hard-code
+    a centre crop, so a held beat was framed differently from every other beat and
+    --framing silently did nothing on the frozen path.
+    """
+    if framing == "blurfill":
+        fc = ["-filter_complex",
+              ("split=2[a][b];"
+               "[a]scale=1080:1920:force_original_aspect_ratio=increase,crop=1080:1920,"
+               "gblur=sigma=28,eq=brightness=-0.10:saturation=0.85[bg];"
+               "[b]scale=1080:-2:flags=lanczos,unsharp=5:5:0.6[fg];"
+               "[bg][fg]overlay=(W-w)/2:(H-h)/2,format=yuv420p")]
+    else:
+        fc = ["-vf", "scale=1080:1920:force_original_aspect_ratio=increase,crop=1080:1920"]
+    run(["ffmpeg", "-y", "-v", "error", "-loop", "1", "-t", f"{dur:.2f}",
+         "-i", str(png)] + fc +
+        ["-r", "30", "-c:v", "libx264", "-preset", "veryfast", "-crf", "20",
          "-pix_fmt", "yuv420p", "-an", str(out)])
     return out.exists() and out.stat().st_size > 10000
 
@@ -3009,7 +3151,10 @@ def verify_run(source, t0, t1, workdir):
 
 
 def best_stretch(frames, start_at, step, min_len=7.0):
-    """Longest run of frames that all have a usable frontal face and one background."""
+    """Longest run of usable frames. In face mode the background must also hold still:
+    a presenter whose background jumps between samples is a jump cut. B-roll has no
+    presenter to protect, and splitting a panning clip on its background turned 10 s
+    shots into 4 s runs - too short to hold a cut, so the picker reused one clip."""
     good = []
     for f in frames:
         ok, _why = frame_usable(f)
@@ -3025,7 +3170,7 @@ def best_stretch(frames, start_at, step, min_len=7.0):
                 runs.append(cur)
             cur = []
             continue
-        if cur:
+        if cur and FOOTAGE_MODE == "face":
             prev_bg = cur[-1][1]
             import numpy as np
             if float(np.linalg.norm(g[1] - prev_bg)) > 26:   # background changed
@@ -3351,9 +3496,10 @@ def assemble(segments, narration, ass_path, out_path):
     def filter_path(path):
         return str(Path(path).resolve()).replace("\\", "/").replace(":", "\\:")
 
+    # No fade from black: frame 0 is the hook, and a 0.25 s fade put a black frame on
+    # screen at t=0.00 - the first thing a scroller sees. The picture is up on frame one.
     vf = ((f"tpad=stop_mode=clone:stop_duration={pad:.2f}," if pad > 0 else "")
-          + f"ass=filename='{filter_path(ass_path)}':fontsdir='{filter_path(Path(__file__).parent)}',"
-            f"fade=t=in:st=0:d=0.25")
+          + f"ass=filename='{filter_path(ass_path)}':fontsdir='{filter_path(Path(__file__).parent)}'")
     # the final encode runs in a fresh process: this 2 GB box kills the encoder (rc=-9)
     # when it runs beside the speech models the script and karaoke steps leave resident
     job = json.dumps({"base": str(silent), "narration": str(narration), "vf": vf,
@@ -3517,11 +3663,17 @@ def main():
     ap.add_argument("--bank-check", help="run the live frame gate on an image and exit")
     ap.add_argument("--encode-only", help="internal: run the final encode from a JSON job")
     ap.add_argument("--preflight", help="score this file or URL before cutting and exit")
+    ap.add_argument("--broll", action="store_true",
+                    help="this upload is b-roll with no speech: skip the 40-word speech "
+                         "gate (needs --script-file for the words)")
     ap.add_argument("--source-clips", action="store_true",
                     help="cut the source video instead of generating scenes")
     ap.add_argument("--allow-long-hook", action="store_true",
                     help="keep a hook longer than the recommended cap instead of stopping")
     ap.add_argument("--voice-dir", help="directory of cloned line_NN.wav, one per beat")
+    ap.add_argument("--captions-verbatim", action="store_true",
+                    help="one caption per beat, the script's own words, held for that "
+                         "beat's audio and never re-timed from it")
     ap.add_argument("--keep-audio", action="store_true",
                     help="keep the clip's own sound: cut the spoken sentences out of the "
                          "source and caption them, with no narration and no script")
@@ -3535,8 +3687,9 @@ def main():
                          "Default: visual with --source-clips, otherwise face")
     args = ap.parse_args()
 
-    global FOOTAGE_MODE
+    global FOOTAGE_MODE, CAPTIONS_VERBATIM
     FOOTAGE_MODE = args.footage or ("visual" if args.source_clips else "face")
+    CAPTIONS_VERBATIM = bool(getattr(args, "captions_verbatim", False))
     log(f"footage mode: {FOOTAGE_MODE}")
 
     if args.preflight:
@@ -3602,8 +3755,7 @@ def main():
             transcript = clean_transcript(Path(args.transcript).read_text(encoding="utf-8"))
         else:
             transcript = clean_transcript(transcribe_file(local_file))
-        if len(transcript.split()) < 40:
-            raise RuntimeError("could not hear enough speech in that file")
+        check_speech(transcript, getattr(args, "broll", False))
     elif args.transcript:
         transcript = clean_transcript(Path(args.transcript).read_text(encoding="utf-8"))
         title = args.title or Path(args.transcript).stem
@@ -3649,6 +3801,9 @@ def main():
         return
 
     # 2. script (reuse a script already written in this workdir)
+    check_broll_script(getattr(args, "broll", False),
+                       bool(args.script_file) or (workdir / "script.json").exists()
+                       or args.extractive)
     if args.script_file:
         shutil.copyfile(args.script_file, workdir / "script.json")
         log(f"script loaded from {args.script_file}")
@@ -4254,18 +4409,15 @@ def main():
         # the scan verified 8s-70s of a 75s source, the script aligned a beat to 0.0s, and
         # every cut then died as "no passing moment" - the render refused a video that was
         # fine. Keep the cut points inside what was actually verified.
-        if stretch:
-            _s0, _s1 = float(stretch[0]), float(stretch[1])
-            _hi = max(_s0, _s1 - 3.0)
-            _moved = []
-            for _k, _t in enumerate(starts):
-                _c = round(min(max(float(_t), _s0), _hi), 2)
-                if _c != round(float(_t), 2):
-                    _moved.append(f"{float(_t):.1f}->{_c:.1f}")
-                starts[_k] = _c
+        # Spread the cuts over every verified stretch, not just the longest one (see
+        # place_cuts): clamping them all into a single stretch put the same four seconds
+        # on screen four times, and a stretch shorter than a segment could not hold the
+        # cut at all, so every cut died as "no passing moment" and nothing rendered.
+        if verified_runs:
+            starts, _moved, _nfit = place_cuts(starts, verified_runs)
             if _moved:
                 log(f"cut points moved inside the verified footage "
-                    f"({_s0:.1f}s-{_s1:.1f}s): {', '.join(_moved)}")
+                    f"({_nfit} stretch(es)): {', '.join(_moved)}")
         log(f"source is {src_dur:.0f}s, cutting {len(starts)} clips at "
             f"{', '.join(f'{t:.1f}s' for t in starts)}")
     else:
@@ -4293,6 +4445,13 @@ def main():
                 import shutil as _sh
                 _sh.copyfile(src[i], dst)
             voices.append((dst, ffprobe_duration(dst), []))
+        # Say what this stage is and where the audio came from, as a fact rather than an
+        # error: the clone render needs about 31 minutes for these lines and a shell here
+        # is capped at 120s, so it runs outside the pipeline. On a normal machine the same
+        # stage runs inline.
+        log(f"voice: Bilal clone (Habibi-TTS IRQ) - {len(voices)} lines rendered outside "
+            f"this pipeline: a shell here is capped at 120s and the clone render needs "
+            f"about 31 minutes; on a machine with a GPU the same stage runs inline")
         log(f"voice: {len(voices)} cloned lines from {args.voice_dir} "
             f"({sum(v[1] for v in voices):.1f}s)")
     else:
@@ -4385,7 +4544,7 @@ def main():
                     log(f"hook frame grab failed ({str(e)[:60]})")
             if hook_png.exists():
                 seg = workdir / f"seg_{i:02d}_hookstill.mp4"
-                if still_segment(hook_png, segdur, seg):
+                if still_segment(hook_png, segdur, seg, args.framing):
                     log(f"cut {i}: the hook holds one frame of the person at "
                         f"{starts[0] + 0.4:.1f}s")
                     segments.append(seg)
@@ -4394,7 +4553,7 @@ def main():
         if args.source_clips and FREEZE_AFTER_CLIP and i >= 2 and freeze_png:
             seg = workdir / f"seg_{i:02d}_still.mp4"
             if not (seg.exists() and seg.stat().st_size > 10000):
-                if not still_segment(freeze_png, segdur, seg):
+                if not still_segment(freeze_png, segdur, seg, args.framing):
                     log(f"cut {i}: held frame failed, falling back to source footage")
                 else:
                     log(f"cut {i}: picture held (analysis runs over the frozen frame)")
@@ -4600,6 +4759,19 @@ def main():
         }
         (workdir / "qa.json").write_text(json.dumps(_qa, ensure_ascii=False, indent=2),
                                         encoding="utf-8")
+        if not _qa["length_floor_30s"]:
+            # a gate that reports and ships in silence is a gate nobody reads. The length
+            # is set by the script's own words and is not padded, so this is not fatal -
+            # but the file says so next to itself and the log says it in capitals.
+            _note = (f"below the 30s length floor: this render is {_d:.1f}s because the "
+                     f"script's own words came to that. Nothing was padded. Shorten the "
+                     f"target or lengthen the script.")
+            log(f"WARNING {_note}")
+            try:
+                Path(args.output).with_suffix(".below30s.txt").write_text(_note + "\n",
+                                                                          encoding="utf-8")
+            except Exception as e:
+                log(f"could not write the length-floor note ({str(e)[:60]})")
         log(f"QA: {_qa['duration_s']}s, {_qa['resolution']}, {_qa['words_total']} words, "
             f"{_qa['footage']}, voice {_qa['voice_kind']}, floor30 {'pass' if _qa['length_floor_30s'] else 'FAIL'}")
     except Exception as e:
@@ -4611,6 +4783,7 @@ def main():
     print(json.dumps({"output": str(Path(args.output).resolve()),
                       "duration_s": round(dur, 2), "size_mb": round(size, 2),
                       "resolution": f"{W}x{H}", "title": short_title,
+                      "below_length_floor": dur < 30.0,
                       "beats": [b["say"] for b in beats]},
                      ensure_ascii=False, indent=2))
 

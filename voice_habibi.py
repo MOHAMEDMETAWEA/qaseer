@@ -337,8 +337,15 @@ def load_engine(cfg, log=print, dtype=None):
 
     model = model.to(device)
     vocoder = load_vocoder(vocoder_name=mel.mel_spec_type, is_local=False, device=device)
-    ref_audio, ref_text = preprocess_ref_audio_text(str(cfg["ref"]), cfg["ref_text"],
-                                                    show_info=log, device=device)
+    try:
+        ref_audio, ref_text = preprocess_ref_audio_text(str(cfg["ref"]), cfg["ref_text"],
+                                                        show_info=log, device=device)
+    except TypeError:
+        # f5-tts 1.2.x dropped the device argument: the reference clip is decoded on the
+        # CPU either way and travels with the model. Passing it made the whole backend
+        # die with "unexpected keyword argument 'device'" before a single line rendered.
+        ref_audio, ref_text = preprocess_ref_audio_text(str(cfg["ref"]), cfg["ref_text"],
+                                                        show_info=log)
     log("voice: engine ready")
     _ENGINE = {"model": model, "vocoder": vocoder, "infer_process": infer_process,
                "ref_audio": ref_audio, "ref_text": ref_text, "dtype": str(torch_dtype),
