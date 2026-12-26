@@ -859,17 +859,26 @@ def _download_to(url, path, timeout=900, chunk=4 * 1024 * 1024):
             h = dict(headers)
             h["Range"] = f"bytes={start}-{start + chunk - 1}"
             req = urllib.request.Request(url, headers=h)
-            with urllib.request.urlopen(req, timeout=timeout) as r:
-                cr = r.headers.get("Content-Range") or ""
-                # a server that ignores Range answers 200 with the whole body and no
-                # Content-Range. Treating that as a range would append the same bytes
-                # again on the next pass, and again, until the file was a multiple of
-                # the source. Only 206 with a Content-Range is a real partial answer.
-                partial = (getattr(r, "status", 200) == 206) and bool(cr)
-                if total is None:
-                    m = re.search(r"/(\d+)", cr)
-                    total = int(m.group(1)) if m else None
-                data = r.read()
+            data = None
+            partial = False
+            for attempt in range(4):
+                try:
+                    with urllib.request.urlopen(req, timeout=timeout) as r:
+                        cr = r.headers.get("Content-Range") or ""
+                        # a server that ignores Range answers 200 with the whole body and no
+                        # Content-Range. Treating that as a range would append the same bytes
+                        # again on the next pass, and again, until the file was a multiple of
+                        # the source. Only 206 with a Content-Range is a real partial answer.
+                        partial = (getattr(r, "status", 200) == 206) and bool(cr)
+                        if total is None:
+                            m = re.search(r"/(\d+)", cr)
+                            total = int(m.group(1)) if m else None
+                        data = r.read()
+                    break
+                except Exception:
+                    if attempt == 3:
+                        raise
+                    time.sleep(1.5 * (attempt + 1))
             if not data:
                 break
             fh.write(data)
@@ -3776,7 +3785,11 @@ def main():
                     # no caption track at all: this is common, so the audio is
                     # transcribed instead. Say which route was used.
                     log(f"no captions ({str(e3)[:80]}), transcribing the audio instead")
-                    src = proxy_download(args.url, workdir)
+                    try:
+                        src = download_source(args.url, workdir)
+                    except Exception as e4:
+                        log(f"yt-dlp download failed ({str(e4)[:60]}), trying the proxy")
+                        src = proxy_download(args.url, workdir)
                     transcript = clean_transcript(transcribe_file(src))
                     title = args.title or workdir.name
                     if len(transcript.split()) < 40:
