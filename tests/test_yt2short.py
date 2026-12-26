@@ -201,6 +201,22 @@ def test_the_fact_check_is_handed_the_transcript():
     assert "fact_check(beats, check_source" in source
 
 
+# ---------------------------------------------------------- 16. no stacked captions --
+def test_captions_never_overlap():
+    """Each caption group carried a flat 0.10s tail, which could exceed the next group's
+    start inside the same beat: two caption boxes were drawn on the same frames of a real
+    27s render."""
+    beats = [{"say": " ".join(f"كلمة{i}" for i in range(12)), "role": "hook", "visual": "v"}]
+    bounds = [{"t": i * 0.30, "d": 0.30,
+               "w": f"كلمة{i}" + ("." if i == 5 else "")} for i in range(12)]
+    events = yt2short.build_captions(beats, [(None, 3.0, bounds)], 0.0)
+    assert len(events) >= 2, "a sentence break should split this into two caption lines"
+    for first, second in zip(events, events[1:]):
+        assert second[0] >= first[1] - 1e-9, f"caption {first[:2]} overlaps {second[:2]}"
+    for start, end, *_ in events:
+        assert end > start
+
+
 # ---------------------------------------------------------- 15. caption tail --
 def test_the_last_caption_never_outlives_the_render():
     """The trailing hold added a flat 8 seconds to the last caption event, with no clamp:
@@ -337,3 +353,67 @@ def test_yunet_uses_the_first_path_that_exists(monkeypatch, tmp_path):
     monkeypatch.setattr(yt2short, "_YUNET_TRIED", False)
     assert yt2short._yunet() is not None
     assert used["path"] == str(first)
+
+
+def test_place_cuts_spreads_over_every_verified_stretch():
+    """Clamping every cut into the longest stretch put one shot on screen four times."""
+    import yt2short as y
+
+    runs = [(5.0, 15.0, 6), (20.0, 30.0, 6), (35.0, 45.0, 6)]
+    starts, moved, fits = y.place_cuts([6.0, 7.0, 8.0], runs)
+    assert fits == 3
+    assert len(starts) == 3
+    assert len({s for s in starts}) == 3, starts
+    assert starts[1] >= 20.0 and starts[2] >= 35.0, starts
+    for s in starts:
+        assert any(a <= s and s + 6.5 <= b for a, b, _n in runs), s
+
+
+def test_place_cuts_keeps_a_minimum_gap_between_cuts():
+    """The beat offsets follow the narration, so the early cuts piled up at the head."""
+    import yt2short as y
+
+    starts, _moved, _fits = y.place_cuts([7.5, 12.0, 16.5], [(5.0, 45.0, 20)])
+    gaps = [round(b - a, 2) for a, b in zip(starts, starts[1:])]
+    assert all(g >= 5.0 for g in gaps), gaps
+    assert starts[-1] + 6.5 <= 45.0
+
+
+def test_verbatim_captions_hold_each_line_for_its_own_wav(monkeypatch):
+    """One caption per wav, the script's own words, and it never outlives its wav."""
+    import yt2short as y
+
+    monkeypatch.setattr(y, "CAPTIONS_VERBATIM", True)
+    beats = [{"say": "سطر أول", "role": "hook"},
+             {"say": "سطر ثانٍ طويل نوعاً ما", "role": "analysis"},
+             {"say": "سطر ثالث", "role": "opinion"}]
+    voices = [(None, 2.0, []), (None, 3.5, []), (None, 1.5, [])]
+    events = y.build_captions(beats, voices, 0.0)
+    assert [e[2] for e in events] == [b["say"] for b in beats]
+    for (s, e, _t), (_p, dur, _b) in zip(events, voices):
+        assert round(e - s, 2) <= round(dur, 2), (s, e, dur)
+    assert round(events[1][0], 2) == round(2.0 + y.GAP, 2)
+
+
+def test_broll_source_skips_the_speech_gate():
+    """A b-roll upload carries no speech: the 40-word gate is for talking heads."""
+    import pytest
+    import yt2short as y
+
+    with pytest.raises(RuntimeError):
+        y.check_speech("", False)
+    with pytest.raises(RuntimeError):
+        y.check_speech("two words", False)
+    assert y.check_speech("", True) is True
+    assert y.check_speech("x " * 60, False) is True
+
+
+def test_broll_without_a_script_says_so():
+    """No speech and no supplied lines: there is nothing to say, and that is not silent."""
+    import pytest
+    import yt2short as y
+
+    with pytest.raises(SystemExit):
+        y.check_broll_script(True, False)
+    assert y.check_broll_script(True, True) is True
+    assert y.check_broll_script(False, False) is True
