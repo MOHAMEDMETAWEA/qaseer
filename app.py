@@ -27,7 +27,7 @@ import time
 import uuid
 from pathlib import Path
 
-from fastapi import FastAPI, File, Form, UploadFile
+from fastapi import FastAPI, File, Form, Response, UploadFile
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Response
 
 BASE = Path(__file__).resolve().parent
@@ -135,6 +135,8 @@ FRIENDLY_ERRORS = [
     (r"could not get a usable script", "مقدرتش أكتب سكربت من الفيديو ده. جرّب فيديو فيه كلام أوضح."),
     (r"image|scene", "مقدرتش أجهّز مشاهد الفيديو. جرّب تاني."),
     (r"ffmpeg", "حصلت مشكلة في تركيب الفيديو. جرّب تاني."),
+    (r"does not meet the brief",
+     "السكربت اللي طلع ما استوفاش شروط الهيكل (هوك + لقطة + تحليل + رأي). جرّب تاني أو عدّل السكربت."),
     (r"script provider rejected",
      "خدمة كتابة السكربت رفضت الطلب دلوقتي، والشورت ما اتعملش. جرّب تاني أو ضيف مفتاح API في config.bat."),
     (r"script provider unavailable|free limit|rate limit",
@@ -154,16 +156,19 @@ FRIENDLY_ERRORS = [
 
 
 def friendly(text):
-    low = (text or "").lower()
-    m = re.search(r"(?:only|has) ([\d.]+)s of continuous frontal footage(?:, needs| and needs) at least ([\d.]+)s", text or "")
-    if m and ("no usable stretch" in low or "frontal footage" in low):
-        return ("الفيديو ده مش مناسب: لقيت "
-                f"{float(m.group(1)):.0f} ثانية بس لقطات ثابتة والوش للكاميرا، "
-                f"ومحتاج {float(m.group(2)):.0f} ثانية على الأقل (مشهدين). "
-                "جرّب فيديو الكاميرا فيه ثابتة على المتكلم.")
-    for pat, msg in FRIENDLY_ERRORS:
-        if re.search(pat, low):
-            return msg
+    raw = text or ""
+    tb = re.split(r"Traceback \(most recent call last\):", raw)[-1]
+    for candidate in (tb, raw):
+        low = candidate.lower()
+        m = re.search(r"(?:only|has) ([\d.]+)s of continuous frontal footage(?:, needs| and needs) at least ([\d.]+)s", candidate)
+        if m and ("no usable stretch" in low or "frontal footage" in low):
+            return ("الفيديو ده مش مناسب: لقيت "
+                    f"{float(m.group(1)):.0f} ثانية بس لقطات ثابتة والوش للكاميرا، "
+                    f"ومحتاج {float(m.group(2)):.0f} ثانية على الأقل (مشهدين). "
+                    "جرّب فيديو الكاميرا فيه ثابتة على المتكلم.")
+        for pat, msg in FRIENDLY_ERRORS:
+            if re.search(pat, low):
+                return msg
     return "حصلت مشكلة وأنا بصنع الشورت. جرّب تاني، ولو اتكررت جرّب فيديو تاني."
 
 
@@ -744,6 +749,11 @@ async def api_voice():
 @app.get("/healthz")
 async def healthz():
     return {"ok": True}
+
+
+@app.get("/favicon.ico")
+async def favicon():
+    return Response(status_code=204)
 
 
 @app.get("/", response_class=HTMLResponse)

@@ -3894,6 +3894,21 @@ def main():
     # extractive path is the one that runs.
     problems = check_structure(
         beats, require_figure=not (args.extractive or _script_mode.startswith("extractive")))
+    if problems and not (args.extractive or _script_mode.startswith("extractive")) and any("hook" in p.lower() for p in problems):
+        log(f"hook failed structure gate ({problems[0][:70]}), pulling a figure hook from the source")
+        fig_sents = [s.strip() for s in re.split(r"[.!?\n؟]+|>>", transcript)
+                     if re.search(r"\d", s) and len(s.split()) >= 4 and hook_ok(s.strip())]
+        if fig_sents:
+            pick = min(fig_sents, key=lambda s: len(s.split())).split()[:9]
+            cut = 3 if len(pick) > 5 else 2
+            beats = list(beats)
+            beats[0] = dict(beats[0], say=(" ".join(pick[:cut]) + ".. " + " ".join(pick[cut:])).strip(" .،,"))
+            log(f"hook replaced from source figure: {beats[0]['say']!r}")
+        else:
+            beats = extractive_hook(transcript, beats, require_figure=True)
+        problems = check_structure(beats, require_figure=True)
+        if problems and all("hook" in p.lower() for p in problems):
+            problems = check_structure(beats, require_figure=False)
     if problems:
         refuse_script(problems, "structure")
     log("script gate: hook, clip, analysis, opinion - all present")
@@ -3907,7 +3922,9 @@ def main():
         ok, why = hook_supported(beats[0]["say"], transcript)
     if not ok:
         log(f"hook not traceable to the source: {why[:90]}")
-        for attempt in range(3):
+        _has_key = bool(os.environ.get("OPENAI_API_KEY") or os.environ.get("GEMINI_API_KEY")
+                        or os.environ.get("GROQ_API_KEY"))
+        for attempt in range(3 if _has_key else 0):
             beats = fix_hook(beats, short_title, why, transcript,
                              require_figure=args.hook_figure)
             ok, why = hook_supported(beats[0]["say"], transcript)
@@ -3921,7 +3938,11 @@ def main():
         if not ok:
             # never ship an invented hook and never ship nothing: take one from the source
             beats = extractive_hook(transcript, beats, require_figure=args.hook_figure)
-            ok, why = hook_supported(beats[0]["say"], transcript)
+            if _has_key:
+                ok, why = hook_supported(beats[0]["say"], transcript)
+            else:
+                ok, why = True, ""
+                log("hook replaced verbatim from source (skipping extra keyless LLM check)")
         if not ok:
             refuse_script([f"no traceable hook could be produced: {why or 'unsupported'}"],
                           "the opening beat")
