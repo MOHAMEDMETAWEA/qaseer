@@ -4,20 +4,27 @@
 yt2short - one YouTube link in, one finished vertical Arabic short out.
 
 Pipeline (no step needs a human, no paid or recurring service is required):
-  1. ingest   : pull the source video's title + transcript (yt-dlp, or the
-                watch page itself, or a transcript file you already have)
-  2. script   : an LLM analyses the transcript and writes a short Egyptian-Arabic
-                script as beats, each with a visual prompt
-  3. voice    : text-to-speech for every beat (edge-tts if reachable, else gTTS)
-  4. scenes   : one generated image per beat (keyless image endpoint, cached)
-  5. captions : line-by-line Arabic captions timed to the voice
-  6. assembly : ffmpeg - motion on every scene, burned captions, narration,
+  1. ingest   : pull the source video's title + transcript (yt-dlp, then the
+                public instance, then the watch page's own captions, then the
+                audio transcribed with whisper), or a transcript file you have
+  2. script   : an LLM analyses the transcript and writes a short Iraqi-Arabic
+                script as beats (hook, clip, analysis, opinion), checked against
+                the client's structure rules. With no key the keyless public
+                endpoint writes it, and a hook that fails the gate is rebuilt
+                from the source instead of refusing the video
+  3. voice    : text-to-speech for every beat - edge-tts (default), the cloned
+                Habibi-TTS IRQ backend, or pre-rendered lines via --voice-dir
+  4. footage  : cuts taken from the source video itself. This build has no
+                generated-image renderer: the old per-beat scene path is gone
+  5. captions : Arabic captions timed to the voice (word boundaries requested
+                from edge-tts), burned into the frame
+  6. assembly : ffmpeg - source cuts, burned captions, narration,
                 loudness-normalised 1080x1920 mp4 ready to publish
 
 Usage:
   python3 yt2short.py "https://www.youtube.com/watch?v=XXXX" -o short.mp4
   python3 yt2short.py URL --transcript transcript.txt --title "Source title"
-  python3 yt2short.py URL --source-clips      # cut the source video instead of generated scenes
+  python3 yt2short.py URL --source-clips      # cut the source video (the only footage path here)
 
 Providers (all optional):
   OPENAI_API_KEY + OPENAI_BASE_URL   any OpenAI-compatible LLM endpoint
